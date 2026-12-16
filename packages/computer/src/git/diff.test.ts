@@ -11,6 +11,8 @@
 // Each test builds a tiny repo from scratch in `memfs`, runs
 // `diffWith` against it, and checks the unified-diff output.
 
+import { Buffer } from "node:buffer";
+
 import { createPatch } from "diff";
 import git from "isomorphic-git";
 import { fs as memfs, vol } from "memfs";
@@ -469,6 +471,31 @@ describe("diffSummaryWith (real isomorphic-git + memfs)", () => {
     await memfs.promises.unlink(`${DIR}/empty.txt`);
     const entries = await summary();
     expect(entries).toEqual([{ path: "empty.txt", status: "D", insertions: 0, deletions: 0 }]);
+  });
+
+  it("keeps the first path match when different Git names decode to the same string", async () => {
+    await init();
+    const repo = { fs: memfs, dir: DIR };
+    const old = await git.writeBlob({ ...repo, blob: Buffer.from("old\n") });
+    const edit = await git.writeBlob({ ...repo, blob: Buffer.from("edited\n") });
+    // Git stores raw bytes. Both the UTF-8 replacement character and
+    // a lone 0xff decode to the same name in isomorphic-git.
+    const tree = (first: string) =>
+      git.writeObject({
+        ...repo,
+        type: "tree",
+        format: "content",
+        object: Buffer.concat([
+          Buffer.from("100644 \ufffd\0"),
+          Buffer.from(first, "hex"),
+          Buffer.from("100644 "),
+          Buffer.from([0xff, 0]),
+          Buffer.from(old, "hex"),
+        ]),
+      });
+    expect(await summary({ ref: await tree(old), to: await tree(edit) })).toEqual([
+      { path: "\ufffd", status: "M", insertions: 1, deletions: 1 },
+    ]);
   });
 
   it("keeps both sides of file and directory swaps in path order", async () => {

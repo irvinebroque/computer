@@ -224,19 +224,23 @@ async function collectRefToRef(
     return [];
   }
   const readTree = opts.git.readTree?.bind(opts.git);
-  let files: Map<string, FilePair>;
-  if (readTree) {
-    files = await changedFiles(fromOid, toOid, (oid) =>
+  const byId =
+    readTree &&
+    (await changedFiles(fromOid, toOid, (oid) =>
       readTree({ fs: opts.fs, dir, oid, cache: opts.cache }),
-    );
-  } else {
-    // Clients without readTree can only address blobs by commit and path.
+    ));
+  const files = byId ?? new Map<string, FilePair>();
+  if (!byId) {
+    // Use path lookups for ambiguous names and clients without readTree.
     if (!opts.git.listFiles) return [];
-    files = new Map();
-    for (const path of await opts.git.listFiles({ fs: opts.fs, dir, ref: from })) {
+    for (const path of await opts.git.listFiles({
+      fs: opts.fs,
+      dir,
+      ref: readTree ? fromOid : from,
+    })) {
       files.set(path, { before: fromOid });
     }
-    for (const path of await opts.git.listFiles({ fs: opts.fs, dir, ref: to })) {
+    for (const path of await opts.git.listFiles({ fs: opts.fs, dir, ref: readTree ? toOid : to })) {
       files.set(path, { ...files.get(path), after: toOid });
     }
   }
@@ -247,7 +251,7 @@ async function collectRefToRef(
     const file = files.get(path);
     if (!file || !pathFilter(path)) continue;
     const { before, after } = file;
-    const filepath = readTree ? undefined : path;
+    const filepath = byId ? undefined : path;
     const oldText = before
       ? await readBlobAsText(opts.git, opts.fs, dir, before, filepath, opts.cache)
       : "";
@@ -272,11 +276,16 @@ async function changedFiles(
   fromOid: string,
   toOid: string,
   readTree: (oid: string) => ReturnType<IsomorphicGitReadsClient["readTree"]>,
-): Promise<Map<string, FilePair>> {
+): Promise<Map<string, FilePair> | undefined> {
+  let ambiguous = false;
   const files = new Map<string, FilePair>();
   async function load(oid: string | undefined) {
     const tree = oid ? (await readTree(oid)).tree : [];
-    return new Map(tree.map((entry) => [entry.path, entry]));
+    const entries = new Map(tree.map((entry) => [entry.path, entry]));
+    // Distinct byte names can decode to the same string. A map keeps
+    // the last entry, but isomorphic-git resolves paths to the first.
+    if (entries.size !== tree.length) ambiguous = true;
+    return entries;
   }
 
   async function walk(
@@ -286,9 +295,10 @@ async function changedFiles(
   ): Promise<void> {
     const left = await load(from);
     // resolveRef accepts a full ID without checking that it exists.
-    if (from === to) return;
+    if (from === to || ambiguous) return;
     const right = await load(to);
     for (const name of new Set([...left.keys(), ...right.keys()])) {
+      if (ambiguous) return;
       const a = left.get(name);
       const b = right.get(name);
       if (a?.oid === b?.oid) continue;
@@ -308,7 +318,7 @@ async function changedFiles(
     }
   }
   await walk("", fromOid, toOid);
-  return files;
+  return ambiguous ? undefined : files;
 }
 
 /**
