@@ -25,7 +25,15 @@ export interface FindOptions {
 interface ChildRow {
   name: string;
   child_inode: number;
+  size?: number;
   type: "file" | "dir";
+}
+
+// Only grep requests inode metadata. A directory page can outlive a
+// rename, so it must check the revision before trusting these fields.
+export interface WalkEntry extends WorkspaceFoundEntry {
+  inode?: number;
+  size?: number;
 }
 
 // The inclusion glob and exclusions of one find, compiled.
@@ -81,9 +89,10 @@ export function* iterateFoundEntries(
   directory: string,
   pattern?: string,
   exclude?: string[],
-): IterableIterator<WorkspaceFoundEntry> {
+  withFileInfo = false,
+): IterableIterator<WalkEntry> {
   const start = prepareWalk(db, directory, pattern, exclude);
-  yield* walk(db, start.inode, start.path, start);
+  yield* walk(db, start.inode, start.path, start, withFileInfo);
 }
 
 function prepareWalk(
@@ -174,11 +183,12 @@ function* walk(
   parentInode: number,
   parentPath: string,
   start: WalkStart,
-): IterableIterator<WorkspaceFoundEntry> {
+  withFileInfo = false,
+): IterableIterator<WalkEntry> {
   const { prefix, regex } = start;
   let afterName = "";
   while (true) {
-    const children = readChildren(db, parentInode, afterName);
+    const children = readChildren(db, parentInode, afterName, withFileInfo);
     if (children.length === 0) return;
 
     for (const child of children) {
@@ -191,10 +201,12 @@ function* walk(
         continue;
       }
       if (regex === undefined || regex.test(relativePath)) {
-        yield { path: childPath, type: child.type };
+        yield withFileInfo
+          ? { path: childPath, type: child.type, inode: child.child_inode, size: child.size }
+          : { path: childPath, type: child.type };
       }
       if (child.type === "dir") {
-        yield* walk(db, child.child_inode, childPath, start);
+        yield* walk(db, child.child_inode, childPath, start, withFileInfo);
       }
     }
 
@@ -203,9 +215,14 @@ function* walk(
   }
 }
 
-function readChildren(db: Database, parentInode: number, afterName: string): ChildRow[] {
+function readChildren(
+  db: Database,
+  parentInode: number,
+  afterName: string,
+  withFileInfo: boolean,
+): ChildRow[] {
   return db.all<ChildRow>(
-    `SELECT d.name AS name, d.child_inode AS child_inode, n.type AS type
+    `SELECT d.name AS name, d.child_inode AS child_inode, n.type AS type${withFileInfo ? ", n.size" : ""}
        FROM vfs_dirents d
        JOIN vfs_nodes n ON n.inode = d.child_inode
       WHERE d.parent_inode = ? AND d.name > ?
