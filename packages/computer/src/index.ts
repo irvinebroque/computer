@@ -47,6 +47,11 @@ export {
 export { decodeExecEvents, encodeExecEvents } from "./exec-wire";
 export { R2Bucket, type R2BucketBinding, type R2BucketOptions } from "./mounts/providers/r2";
 export {
+  SharedWorkspace,
+  type SharedWorkspaceBinding,
+  SharedWorkspaceMount,
+} from "./mounts/providers/shared-workspace";
+export {
   WorkerBundle,
   type WorkerBundleEntry,
   type WorkerBundleFile,

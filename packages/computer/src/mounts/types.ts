@@ -11,6 +11,7 @@
 
 import type {
   PassthroughDirent,
+  PassthroughSource,
   PassthroughStat,
   PassthroughWriteOptions,
   SQLiteWorkspaceProvider,
@@ -105,6 +106,10 @@ export interface PassthroughMount extends MountBase {
     path: string,
     options?: { range?: { offset: number; length?: number }; signal?: AbortSignal },
   ): Promise<{ stat: PassthroughStat; body: ReadableStream<Uint8Array>; offset: number } | null>;
+
+  // Optional: search inside this mount without walking it over the network.
+  // All paths, including result paths, are relative to the mount root.
+  readonly search?: PassthroughSource["search"];
 
   // Consulted only when mode is "read-write". Paths are relative to the
   // root, as for reads; every call gets { signal }.

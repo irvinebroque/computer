@@ -133,13 +133,22 @@ mount, eager or passthrough.
 
 - **Directories.** `readdir` of a file throws `ENOTDIR`, as a
   `WorkspaceFsError` (`createWorkspaceError` is exported for it).
-  `find`, `ls` and `grep` walk each mount root they reach with one
+  By default, `find`, `ls` and `grep` walk each mount root they reach with one
   `readdir(path, { recursive: true, limit })`, whose names may contain
   `/`, parents listed before their children. The reply must hold at
   most `limit` entries, `PASSTHROUGH_WALK_LIMIT` (100,000): a longer
   one fails the operation with `EIO`, and a mount whose tree is bigger
   than it will list throws, which fails the operation too. Nothing is
   truncated silently.
+- **Search inside a mount.** A mount can supply a `search` object with
+  `find(directory, pattern, options, signal)` and
+  `grep(pattern, path, options, signal)`. A search that starts inside that
+  mount calls the corresponding method once instead of listing or reading
+  files. It must apply the same filters, order, offsets and limits as
+  `Workspace.fs` and return the same result shapes. Input and result paths
+  are relative to the mount root. Globs are relative to the searched
+  directory. A path outside that directory or an oversized page fails
+  with `EIO`. A search above the mount still uses the ordinary walk.
 - **Walks stop early.** `find` and `grep` over a directory above a root
   merge the mount's walk into the store's where the root falls, and
   stop at their `limit`: a mount the walk doesn't reach, or whose root
@@ -372,6 +381,78 @@ Mirror order for a single path's final state:
 | `exec` writes | pulled into VFS, then mirrored to the mount with bounded concurrency after the post-exec pull. |
 
 ## Built-in providers
+
+### Shared directories
+
+Use `SharedWorkspaceMount` to give two chats the same files without
+sharing their sessions. Export the file-only `SharedWorkspace` Durable
+Object from the Worker. Add a namespace binding and a new migration to
+the existing Worker configuration:
+
+```jsonc
+{
+  "durable_objects": {
+    "bindings": [{ "name": "SHARED", "class_name": "SharedWorkspace" }]
+  },
+  "migrations": [{ "tag": "add-shared-files", "new_sqlite_classes": ["SharedWorkspace"] }]
+}
+```
+
+Have the application authorize the session's access to the tenant and
+project before opening the workspace. Never take the binding, tenant,
+project or access mode from a model or an unchecked request. Use a
+separate Durable Object per chat as before. Each chat calls this helper
+with its **own** state and the **same** authorized project:
+
+```ts
+import { SharedWorkspace, SharedWorkspaceMount, Workspace } from "@cloudflare/computer";
+export { SharedWorkspace };
+
+function openChat(
+  ctx: DurableObjectState,
+  env: { SHARED: DurableObjectNamespace<SharedWorkspace> },
+  project: { tenantId: string; projectId: string; canWrite: boolean },
+) {
+  const key = JSON.stringify([project.tenantId, project.projectId]);
+  return new Workspace({
+    storage: ctx.storage,
+    sessionId: ctx.id.toString(),
+    mounts: {
+      "/workspace/team": SharedWorkspaceMount(() => env.SHARED.getByName(key), {
+        mode: project.canWrite ? "read-write" : "read-only",
+      }),
+    },
+  });
+}
+
+// In the first chat, after openChat:
+await chatA.fs.writeFile("/workspace/team/notes.md", "Review the draft");
+await chatA.fs.writeFile("/workspace/private.md", "Scratch notes");
+
+// In the second chat, with its own Workspace:
+await chatB.fs.readFile("/workspace/team/notes.md", "utf8"); // "Review the draft"
+await chatB.fs.grep("draft", "/workspace/team"); // one search on the file owner
+// /workspace/private.md is not shared.
+```
+
+The mount is writable by default. Read-only mode restricts that mount,
+not other holders of the binding. Keep the binding private to trusted
+application code. Recheck access when opening a session and discard the
+workspace if its grants change. Return a fresh stub from the factory for
+each call. Do not capture a stub from another request.
+
+The owner stores files until you remove them. Closing a chat or removing
+a mount does not delete shared files. The application owns cleanup. Each
+write replaces a whole file; the last write to commit wins. A read followed
+by an edit is not a transaction across chats. Coordinate concurrent edits
+in the application if overwrites are unacceptable.
+
+This is a [read-write passthrough mount](#passthrough-read-write), not a
+copy or a container volume. It shares neither a runtime nor tools.
+Commands that use `Workspace.fs` see live files, but pushes never populate
+the directory in a container. Pulling changes from a container at the
+same path can write through to a writable mount. Use `limit` and `offset`
+on large searches: results cross Workers RPC as a page, not a stream.
 
 ### `R2Bucket(binding, options?)`
 

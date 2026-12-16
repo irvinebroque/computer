@@ -50,7 +50,7 @@ import {
   iterateFoundEntries,
   type WorkspaceFoundEntry,
 } from "./find";
-import { type GrepOptions, grep, grepFiles, type WorkspaceGrepMatch } from "./grep";
+import { type GrepOptions, grep, grepFiles, prepareGrep, type WorkspaceGrepMatch } from "./grep";
 import { ls } from "./ls";
 import { mkdirForSyncParents } from "./mkdir";
 import { invalidateReadOnlyMountCache } from "./mount-guard";
@@ -367,6 +367,15 @@ export async function findWithPassthrough(
     return find(db, directory, pattern, options);
   }
 
+  if (plan.kind === "mount" && plan.target.source.search) {
+    const { target } = plan;
+    const search = plan.target.source.search;
+    const entries = await ask(target, "find", () =>
+      search.find(target.rel, pattern, options, idleSignal()),
+    );
+    return searchResults(target, "find", entries, limit);
+  }
+
   const controller = new AbortController();
   let finished = false;
   const out: WorkspaceFoundEntry[] = [];
@@ -429,6 +438,15 @@ export async function grepWithPassthrough(
   if (!hasPassthroughMounts(db)) return await grep(db, pattern, path, options);
   const { path: canonical } = canonicalizePath(path);
   const plan = planWalk(db, canonical);
+  if (plan.kind === "mount" && plan.target.source.search) {
+    const { target } = plan;
+    const search = plan.target.source.search;
+    const { limit } = prepareGrep(pattern, options);
+    const matches = await ask(target, "grep", () =>
+      search.grep(pattern, target.rel, options, idleSignal()),
+    );
+    return searchResults(target, "grep", matches, limit);
+  }
   const controller = new AbortController();
   let files: Iterable<string> | AsyncIterable<string>;
   if (plan.kind === "mount") {
@@ -461,6 +479,29 @@ export async function grepWithPassthrough(
 }
 
 // --- Walks --------------------------------------------------------
+
+// A delegated search names files relative to the mount. Keep the path
+// the caller used, even when a symlink led into a subdirectory.
+function searchResults<T extends WorkspaceFoundEntry | WorkspaceGrepMatch>(
+  target: PassthroughTarget,
+  op: "find" | "grep",
+  entries: T[],
+  limit: number,
+): T[] {
+  if (!Array.isArray(entries) || entries.length > limit) {
+    throw badReply(target, op, "an invalid result page");
+  }
+  const prefix = target.rel === "" ? "" : `${target.rel}/`;
+  return entries.map((entry) => {
+    const path = entry?.path;
+    const singleFile = op === "grep" && path === target.rel;
+    if (!validEntryName(path, true) || (!singleFile && !path.startsWith(prefix))) {
+      throw badReply(target, op, "a path outside the search");
+    }
+    const shown = singleFile ? target.path : prefixOf(target.path) + path.slice(prefix.length);
+    return { ...entry, path: shown };
+  });
+}
 
 function planWalk(db: Database, canonical: string): WalkPlan {
   try {
@@ -1005,24 +1046,28 @@ function checkStat(
 // A normalized relative name: no empty, "." or ".." segment, no leading
 // or trailing "/", no backslash or NUL. Only a recursive listing may
 // name something below a subdirectory.
-function entryName(target: PassthroughTarget, item: unknown, nested: boolean): string {
-  const name =
-    typeof item === "object" && item !== null ? (item as { name?: unknown }).name : undefined;
-  const valid =
+function validEntryName(name: unknown, nested: boolean): name is string {
+  return (
     typeof name === "string" &&
     name.length > 0 &&
     !name.includes("\0") &&
     !name.includes("\\") &&
     (nested || !name.includes("/")) &&
-    name.split("/").every((part) => part !== "" && part !== "." && part !== "..");
-  if (!valid) {
+    name.split("/").every((part) => part !== "" && part !== "." && part !== "..")
+  );
+}
+
+function entryName(target: PassthroughTarget, item: unknown, nested: boolean): string {
+  const name =
+    typeof item === "object" && item !== null ? (item as { name?: unknown }).name : undefined;
+  if (!validEntryName(name, nested)) {
     throw badReply(
       target,
       "readdir",
       `an invalid entry name ${JSON.stringify(name) ?? String(name)}`,
     );
   }
-  return name as string;
+  return name;
 }
 
 function statResult(name: string, value: PassthroughStat): WorkspaceStatResult {
