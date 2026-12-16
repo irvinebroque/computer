@@ -21,10 +21,39 @@ export function lookupChild(db: Database, parent: number, name: string) {
   );
 }
 
+interface Parent {
+  inode: number;
+  real: string;
+}
+
 interface DirectEntry {
-  parentInode: number;
+  parent: Parent;
   parentPath: string;
   node: { inode: number; type: NodeType } | undefined;
+}
+
+// null means the parent does not exist or is not a directory. Only
+// undefined asks the caller to retry with the full resolver.
+type DirectLookup = DirectEntry | null | undefined;
+
+// Resolve a linked parent rather than the leaf: rm and rename act on
+// the leaf itself. A directory, unlike a file, has only one real name.
+function realParent(db: Database, path: string): Parent | undefined {
+  const parent = resolveInode(db, path);
+  if (parent?.type !== "dir") return undefined;
+  const real = pathOf(db, parent.inode);
+  return real === null ? undefined : { inode: parent.inode, real };
+}
+
+function walkParent(db: Database, parts: string[], parentPath: string): Parent | undefined {
+  let inode = ROOT_INODE;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const child = lookupChild(db, inode, parts[i]);
+    if (child?.type === "symlink") return realParent(db, parentPath);
+    if (child?.type !== "dir") return undefined;
+    inode = child.inode;
+  }
+  return { inode, real: parentPath };
 }
 
 // For rm and rename, keep the parent as we walk down rather than
@@ -35,47 +64,39 @@ interface DirectEntry {
 export function directEntry(
   db: Database,
   path: CanonicalPath,
-  sibling?: DirectEntry,
-): DirectEntry | undefined {
+  sibling?: DirectLookup,
+): DirectLookup {
   const { parts, name, parentPath } = path;
   // SQLite can replace a lone surrogate in a bound name. In that case
   // read back the stored parent for mount checks and cache invalidation.
   if (parentPath === undefined || !parentPath.isWellFormed() || hasPassthroughMounts(db)) {
     return undefined;
   }
-  let parentInode = ROOT_INODE;
-  if (sibling?.parentPath === parentPath) {
-    parentInode = sibling.parentInode;
-  } else {
-    for (let i = 0; i < parts.length - 1; i++) {
-      const child = lookupChild(db, parentInode, parts[i]);
-      if (child?.type !== "dir") return undefined;
-      parentInode = child.inode;
-    }
-  }
-  const child = lookupChild(db, parentInode, name);
+  const parent =
+    sibling?.parentPath === parentPath ? sibling.parent : walkParent(db, parts, parentPath);
+  if (parent === undefined) return null;
+  const child = lookupChild(db, parent.inode, name);
   if (child?.type === null) return undefined;
   return {
-    parentInode,
+    parent,
     parentPath,
     node: child === undefined ? undefined : { inode: child.inode, type: child.type },
   };
 }
 
-export function mutationNode(db: Database, path: CanonicalPath, direct: DirectEntry | undefined) {
+export function mutationNode(db: Database, path: CanonicalPath, direct: DirectLookup) {
   return direct === undefined
     ? resolveInode(db, path.path, { followSymlinks: false })
-    : (direct.node ?? null);
+    : (direct?.node ?? null);
 }
 
 // A hardlinked file can have several paths. Reconstruct the real name
 // from its parent, never from the child inode.
-export function mutationParent(db: Database, path: CanonicalPath, direct: DirectEntry | undefined) {
-  if (direct !== undefined) return { inode: direct.parentInode, realPath: path.path };
-  if (path.parentPath === undefined) return undefined;
-  const parent = resolveInode(db, path.parentPath);
-  if (parent?.type !== "dir") return undefined;
-  const real = pathOf(db, parent.inode);
-  if (real === null) return undefined;
-  return { inode: parent.inode, realPath: real === "/" ? `/${path.name}` : `${real}/${path.name}` };
+export function mutationParent(db: Database, path: CanonicalPath, direct: DirectLookup) {
+  if (direct === null || path.parentPath === undefined) return undefined;
+  const parent = direct?.parent ?? realParent(db, path.parentPath);
+  if (parent === undefined) return undefined;
+  const { inode, real } = parent;
+  if (real === path.parentPath) return { inode, realPath: path.path };
+  return { inode, realPath: real === "/" ? `/${path.name}` : `${real}/${path.name}` };
 }

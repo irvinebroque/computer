@@ -27,12 +27,12 @@ function renameImpl(db: Database, oldPath: string, newPath: string, preflight: b
   db.transactionSync(() => {
     const from = canonicalizePath(oldPath);
     const { path: oldCanonical, name: oldName } = from;
-    const oldEntry = directEntry(db, from);
-    const checkedSource = preflight ? mutationNode(db, from, oldEntry) : undefined;
+    const checkedOld = preflight ? directEntry(db, from) : undefined;
+    const checkedSource = preflight ? mutationNode(db, from, checkedOld) : undefined;
     const to = canonicalizePath(newPath);
     const { path: newCanonical, name: newName } = to;
-    const newEntry = directEntry(db, to, oldEntry);
-    if (preflight && newEntry === undefined)
+    const checkedNew = preflight ? directEntry(db, to, checkedOld) : undefined;
+    if (preflight && checkedNew === undefined)
       resolveInode(db, newCanonical, { followSymlinks: false });
 
     if (oldCanonical === "/") {
@@ -44,6 +44,9 @@ function renameImpl(db: Database, oldPath: string, newPath: string, preflight: b
     assertNotReadOnly(db, oldCanonical);
     assertNotReadOnly(db, newCanonical);
 
+    // Outside the provider preflight, a rejected rename need not walk
+    // either path, and a missing source need not walk the destination.
+    const oldEntry = preflight ? checkedOld : directEntry(db, from);
     const source = checkedSource === undefined ? mutationNode(db, from, oldEntry) : checkedSource;
     if (source === null) {
       throw createWorkspaceError("ENOENT", `no such path: ${oldCanonical}`, oldCanonical);
@@ -56,6 +59,13 @@ function renameImpl(db: Database, oldPath: string, newPath: string, preflight: b
     assertNotReadOnly(db, oldRealPath);
     if (oldCanonical === newCanonical) return;
 
+    // Reuse a preflight or a shared parent. For an unrelated destination,
+    // walking down to a link before resolving its parent costs an extra
+    // trip over the prefix. Let mutationParent do the one walk instead.
+    let newEntry = checkedNew;
+    if (!preflight && oldEntry?.parentPath === to.parentPath) {
+      newEntry = directEntry(db, to, oldEntry);
+    }
     const newParent = mutationParent(db, to, newEntry);
     if (newParent === undefined) {
       throw createWorkspaceError(
@@ -76,7 +86,7 @@ function renameImpl(db: Database, oldPath: string, newPath: string, preflight: b
 
     const existing =
       newEntry !== undefined
-        ? newEntry.node
+        ? newEntry?.node
         : db.one<{ inode: number; type: NodeType }>(
             `SELECT d.child_inode AS inode, n.type AS type
          FROM vfs_dirents d
