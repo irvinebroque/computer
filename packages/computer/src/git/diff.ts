@@ -223,11 +223,15 @@ async function collectRefToRef(
   } catch {
     return [];
   }
+  const pathFilter = makePathFilter(opts.paths);
   const readTree = opts.git.readTree?.bind(opts.git);
   const byId =
     readTree &&
-    (await changedFiles(fromOid, toOid, (oid) =>
-      readTree({ fs: opts.fs, dir, oid, cache: opts.cache }),
+    (await changedFiles(
+      fromOid,
+      toOid,
+      (path) => pathFilter(path, true),
+      (oid) => readTree({ fs: opts.fs, dir, oid, cache: opts.cache }),
     ));
   const files = byId ?? new Map<string, FilePair>();
   if (!byId) {
@@ -245,7 +249,6 @@ async function collectRefToRef(
     }
   }
 
-  const pathFilter = makePathFilter(opts.paths);
   const entries: DiffEntry[] = [];
   for (const path of [...files.keys()].sort()) {
     const file = files.get(path);
@@ -275,6 +278,7 @@ interface FilePair {
 async function changedFiles(
   fromOid: string,
   toOid: string,
+  visitTree: (path: string) => boolean,
   readTree: (oid: string) => ReturnType<IsomorphicGitReadsClient["readTree"]>,
 ): Promise<Map<string, FilePair> | undefined> {
   let ambiguous = false;
@@ -303,7 +307,7 @@ async function changedFiles(
       const b = right.get(name);
       if (a?.oid === b?.oid) continue;
       const path = prefix + name;
-      if (a?.type === "tree" || b?.type === "tree") {
+      if ((a?.type === "tree" || b?.type === "tree") && visitTree(path)) {
         await walk(
           `${path}/`,
           a?.type === "tree" ? a.oid : undefined,
@@ -355,17 +359,21 @@ function normalizeFilepaths(paths: string[] | undefined): string[] | undefined {
   return out;
 }
 
-function makePathFilter(paths: string[] | undefined): (p: string) => boolean {
+function makePathFilter(paths: string[] | undefined): (p: string, tree?: boolean) => boolean {
   if (paths === undefined || paths.length === 0) return () => true;
   // Match either an exact path or a directory prefix. Globs are
   // not supported on this surface; the docs call this out
   // explicitly under the `diff` command reference.
   const exact = new Set(paths.map((p) => normalizePath(p)));
   const prefixes = [...exact].map((p) => `${p}/`);
-  return (candidate) => {
+  return (candidate, tree = false) => {
     const c = normalizePath(candidate);
     if (exact.has(c)) return true;
-    for (const prefix of prefixes) if (c.startsWith(prefix)) return true;
+    // Visit a directory if it contains a requested path, too.
+    const directory = tree ? `${c}/` : undefined;
+    for (const prefix of prefixes) {
+      if (c.startsWith(prefix) || (directory && prefix.startsWith(directory))) return true;
+    }
     return false;
   };
 }

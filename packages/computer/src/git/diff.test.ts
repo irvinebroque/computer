@@ -283,6 +283,25 @@ describe("diffWith ref-to-ref and path filtering", () => {
     }
   });
 
+  it("skips changed subtrees outside a requested file's ancestors", async () => {
+    await init();
+    await commitFile("src/edit", "a\n", "add src");
+    const ref = await commitFile("src-extra/deep/file", "b\n", "add sibling");
+    await commitFile("src/edit", "first\n", "edit src");
+    const to = await commitFile("src-extra/deep/file", "second\n", "edit sibling");
+
+    const readTree = vi.spyOn(git, "readTree");
+    try {
+      const patch = await runRefDiff({ ref, to, paths: ["./src/edit"] });
+      expect(patch).toContain("+first");
+      expect(patch).not.toContain("+second");
+      // Only the root and src trees from each commit are needed.
+      expect(readTree).toHaveBeenCalledTimes(4);
+    } finally {
+      readTree.mockRestore();
+    }
+  });
+
   it("compares the resolved commits even if a branch moves", async () => {
     await init();
     const ref = await commitFile("old.txt", "old\n", "before");
