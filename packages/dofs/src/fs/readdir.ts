@@ -1,8 +1,9 @@
 import { createWorkspaceError } from "../errors";
 import { canonicalizePath } from "../path";
 import type { Database } from "../storage";
+import { currentRev } from "../sync/watermarks";
 import { resolveInode } from "./resolve";
-import { getWriteBuffer, listPendingByParent } from "./writeBuffer";
+import { getWriteBuffer, hasPendingWriteBuffers, listPendingByParent } from "./writeBuffer";
 
 export interface WorkspaceDirentResult {
   name: string;
@@ -131,12 +132,60 @@ function committedNameExists(db: Database, parentInode: number, name: string): b
   );
 }
 
+// Remember one position, not the page. The inode identifies the directory
+// even through aliases. Always read the metadata again, including dirty sizes.
+interface Continuation {
+  parentInode: number;
+  rev: number;
+  nextOffset: number;
+  name: string;
+}
+
+const continuations = new WeakMap<Database, Continuation>();
+const REVISION = "(SELECT v FROM vfs_meta WHERE k = 'rev')";
+const DIRENT_COLUMNS = `n.inode AS inode, d.name AS name, n.type AS type,
+                       n.size AS size, n.mtime AS mtime, n.link_target AS link_target`;
+const DIRENT_SOURCE = `FROM vfs_dirents d
+                       JOIN vfs_nodes n ON n.inode = d.child_inode
+                      WHERE d.parent_inode = ?`;
+
 function readRows(
   db: Database,
   parentInode: number,
   limit: number | undefined,
   offset: number,
 ): DirentRow[] {
+  // A pending create can shift offsets without advancing the revision.
+  // A transaction can roll back a revision and reuse it for another write.
+  const paged = limit !== undefined && !db.inTransaction && !hasPendingWriteBuffers(db);
+  const previous = paged && offset > 0 ? continuations.get(db) : undefined;
+  if (
+    previous?.parentInode === parentInode &&
+    (offset === previous.nextOffset || offset === previous.nextOffset - 1)
+  ) {
+    // The list tool fetches one extra entry to detect another page. Include
+    // that entry again when its offset is the start of the requested page.
+    const comparison = offset === previous.nextOffset ? ">" : ">=";
+    // Put the revision check in the seek bound. A stale position gives
+    // SQLite a NULL bound so it stops immediately. A separate predicate
+    // can make it walk every remaining name before returning no rows.
+    const rows = db.all<DirentRow>(
+      `SELECT ${DIRENT_COLUMNS} ${DIRENT_SOURCE}
+          AND d.name ${comparison} (SELECT ? FROM vfs_meta WHERE k = 'rev' AND v = ?)
+        ORDER BY d.name LIMIT ?`,
+      parentInode,
+      previous.name,
+      previous.rev,
+      limit,
+    );
+    if (rows.length > 0) {
+      rememberPage(db, parentInode, previous.rev, offset, rows);
+      return rows;
+    }
+    // Only an empty result is ambiguous: end of directory or stale position.
+    if (currentRev(db) === previous.rev) return [];
+  }
+
   const pagination =
     limit !== undefined ? "LIMIT ? OFFSET ?" : offset > 0 ? "LIMIT -1 OFFSET ?" : "";
   const params =
@@ -145,20 +194,28 @@ function readRows(
       : offset > 0
         ? [parentInode, offset]
         : [parentInode];
-  return db.all<DirentRow>(
-    `SELECT n.inode AS inode,
-            d.name AS name,
-            n.type AS type,
-            n.size AS size,
-            n.mtime AS mtime,
-            n.link_target AS link_target
-       FROM vfs_dirents d
-       JOIN vfs_nodes n ON n.inode = d.child_inode
-      WHERE d.parent_inode = ?
-      ORDER BY d.name
-      ${pagination}`,
+  const revision = paged ? `, ${REVISION} AS rev` : "";
+  const rows = db.all<DirentRow & { rev?: number }>(
+    `SELECT ${DIRENT_COLUMNS}${revision} ${DIRENT_SOURCE}
+      ORDER BY d.name ${pagination}`,
     ...params,
   );
+  const rev = rows[0]?.rev;
+  if (rev !== undefined) rememberPage(db, parentInode, rev, offset, rows);
+  return rows;
+}
+
+function rememberPage(
+  db: Database,
+  parentInode: number,
+  rev: number,
+  offset: number,
+  rows: DirentRow[],
+): void {
+  const name = rows.at(-1)?.name;
+  if (name !== undefined && name.length <= 512) {
+    continuations.set(db, { parentInode, rev, nextOffset: offset + rows.length, name });
+  }
 }
 
 function toResult(db: Database, parentPath: string, row: DirentRow): WorkspaceDirentResult {
