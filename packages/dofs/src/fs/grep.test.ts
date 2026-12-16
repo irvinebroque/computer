@@ -1,9 +1,19 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { grep } from "./grep";
+import { grep, grepFiles } from "./grep";
+import { link } from "./link";
 import { mkdir } from "./mkdir";
+import { readFile } from "./readFile";
+import { rename } from "./rename";
+import { symlink } from "./symlink";
 import { withDB } from "./with-db";
-import { CHUNK_SIZE, writeFile } from "./writeFile";
+import {
+  CHUNK_SIZE,
+  writeFile,
+  openWriteBufferSync,
+  writeRangeSync,
+  releaseWriteBufferSync,
+} from "./writeFile";
 
 describe("grep", () => {
   it("returns no matches for an empty file", async () => {
@@ -241,6 +251,115 @@ describe("grep", () => {
     });
   });
 
+  it("does not copy the contents of small, nonmatching files out of SQLite", async () => {
+    await withDB(async (db) => {
+      for (let index = 0; index < 64; index += 1) {
+        await writeFile(db, `/file-${index}`, `plain ${index}\n`.padEnd(2048), {}, () => 0);
+      }
+      await writeFile(db, "/module.ts", "x".repeat(128 * 1024), {}, () => 0);
+      await writeFile(db, "/hit", "TODO\n", {}, () => 0);
+      const all = vi.spyOn(db, "all");
+
+      expect(await grep(db, "TODO", "/")).toEqual([{ path: "/hit", line: 1, text: "TODO" }]);
+
+      const rows = all.mock.results.flatMap((result) =>
+        result.type === "return" ? result.value : [],
+      );
+      const payloads = rows
+        .flatMap((row) => Object.values(row))
+        .filter((value) => value instanceof Uint8Array && value.byteLength >= 2048);
+      expect(payloads).toHaveLength(0);
+    });
+  });
+
+  it("does not bind a literal longer than 64 bytes once per file", async () => {
+    await withDB(async (db) => {
+      const pattern = `a${"b".repeat(63)}y`;
+      await writeFile(db, "/a", "ab".repeat(64 * 1024), {}, () => 0);
+      await writeFile(db, "/b", pattern, {}, () => 0);
+      const all = vi.spyOn(db, "all");
+
+      expect(await grep(db, pattern, "/")).toEqual([{ path: "/b", line: 1, text: pattern }]);
+      const bindings = all.mock.calls.flatMap(([, ...values]) => values);
+      expect(bindings.some((value) => value instanceof Uint8Array && value.byteLength > 64)).toBe(
+        false,
+      );
+    });
+  });
+
+  it("agrees with streaming on dense, sparse and absent literals", async () => {
+    await withDB(async (db) => {
+      mkdir(db, "/src/a", { recursive: true }, () => 0);
+      const paths = ["/src/a/first.ts", "/src/a.ts", "/src/b.ts"];
+      await writeFile(db, paths[0], "\uFEFF.*\n\n.*\r\n.*\n", {}, () => 0);
+      await writeFile(db, paths[1], "no hits\n.*\n.*", {}, () => 0);
+      await writeFile(db, paths[2], "a\0b\n\u{1F914}\n.*\n", {}, () => 0);
+      await writeFile(db, "/src/skip.ts", ".*", {}, () => 0);
+      await writeFile(db, "/src/ignore.txt", ".*", {}, () => 0);
+      symlink(db, "a.ts", "/src/link.ts", () => 0);
+
+      for (const pattern of [".*", "a\0b", "\u{1F914}", "\uFEFF", "missing"]) {
+        for (const page of [{}, { offset: 2, limit: 2 }]) {
+          const options = { context: 2, include: "**/*.ts", exclude: ["skip.ts"], ...page };
+          const streamed = await grepFiles(pattern, paths, options, (path) => readFile(db, path));
+          expect(await grep(db, pattern, "/src", options)).toEqual(streamed);
+        }
+      }
+    });
+  });
+
+  it("preserves decoder replacements and matches on half a surrogate pair", async () => {
+    await withDB(async (db) => {
+      const bytes = new Uint8Array([0xff, 0x0a, 0xf0, 0x9f, 0xa4, 0x94, 0x0a, 0xe2]);
+      await writeFile(db, "/broken", bytes, {}, () => 0);
+      for (const pattern of ["\uFFFD", "\uD83E", "\uDD14", "\u{1F914}", ""]) {
+        const options = { context: 2 };
+        const streamed = await grepFiles(pattern, ["/broken"], options, (path) =>
+          readFile(db, path),
+        );
+        expect(await grep(db, pattern, "/", options)).toEqual(streamed);
+      }
+    });
+  });
+
+  it("reports missing content only if the walk reaches it", async () => {
+    await withDB(async (db) => {
+      await writeFile(db, "/b", "missing", {}, () => 0);
+      db.run("DELETE FROM vfs_blob_bytes");
+      await writeFile(db, "/a", "TODO", {}, () => 0);
+      expect(await grep(db, "TODO", "/", { limit: 1 })).toHaveLength(1);
+      expect(await grep(db, "TODO", "/", { exclude: ["b"] })).toHaveLength(1);
+      await expect(grep(db, "TODO", "/")).rejects.toMatchObject({ code: "EIO", path: "/b" });
+    });
+  });
+
+  it("reads replacements and dirty hardlinks even after a directory page has been listed", async () => {
+    await withDB(async (db) => {
+      mkdir(db, "/src", {}, () => 0);
+      await writeFile(db, "/src/a", "TODO", {}, () => 0);
+      await writeFile(db, "/src/b", "miss", {}, () => 0);
+      await writeFile(db, "/other", "TODO", {}, () => 0);
+      await writeFile(db, "/alias", "miss", {}, () => 0);
+      link(db, "/alias", "/src/c");
+      symlink(db, "/src", "/root", () => 0);
+
+      const search = grep(db, "TODO", "/root");
+      rename(db, "/other", "/src/b");
+      expect((await search).map((match) => match.path)).toEqual(["/root/a", "/root/b"]);
+
+      const buffered = grep(db, "TODO", "/root");
+      openWriteBufferSync(db, "/alias");
+      writeRangeSync(db, "/alias", new TextEncoder().encode("TODO"), 0, {}, () => 0);
+      expect((await buffered).map((match) => match.path)).toEqual([
+        "/root/a",
+        "/root/b",
+        "/root/c",
+      ]);
+      expect(await grep(db, "miss", "/root")).toEqual([]);
+      releaseWriteBufferSync(db, "/alias", () => 0);
+    });
+  });
+
   it("walks each directory page once during a search", async () => {
     await withDB(async (db) => {
       for (let index = 0; index < 260; index += 1) {
@@ -250,6 +369,9 @@ describe("grep", () => {
 
       expect(await grep(db, "missing", "/", { include: "*.txt", limit: 1 })).toEqual([]);
 
+      // One payload lookup per file at most, plus a few queries for the
+      // root and directory pages. Never walk the path again for each miss.
+      expect(all.mock.calls.length).toBeLessThan(275);
       const childPageQueries = all.mock.calls.filter(([query]) =>
         String(query).includes("d.name > ?"),
       );
@@ -261,10 +383,10 @@ describe("grep", () => {
   it("matches across a chunk boundary", async () => {
     await withDB(async (db) => {
       // Lay out a file whose line straddles the 512KiB chunk boundary.
-      const pad = "a".repeat(CHUNK_SIZE - 5);
+      const pad = "a".repeat(CHUNK_SIZE - 2);
       const content = `${pad}TODO straddle\nafter\n`;
       await writeFile(db, "/big.txt", content, {}, () => 0);
-      const matches = await grep(db, "TODO", "/big.txt");
+      const matches = await grep(db, "TODO", "/");
       expect(matches).toHaveLength(1);
       expect(matches[0].path).toBe("/big.txt");
       expect(matches[0].text.endsWith("TODO straddle")).toBe(true);
