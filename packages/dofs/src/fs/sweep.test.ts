@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import type { Database } from "../storage";
+import { CountingStorage } from "../bench/counting-storage";
+import { Database } from "../storage";
 import { stageBlob } from "../sync/blobs";
 import { buildManifest } from "../sync/manifests";
 import { gc } from "./gc";
@@ -63,6 +64,53 @@ afterEach(() => {
 });
 
 describe("incremental sweep", () => {
+  it("reads no extra rows for references inside the grace window", async () => {
+    const measure = (linked: boolean) =>
+      withDB((storage) => {
+        for (let i = 0; i < SWEEP_ROWS_PER_WRITE; i++) {
+          if (linked) {
+            writeFileSync(storage, `/f${i}`, new TextEncoder().encode(String(i)), {}, NOW);
+          } else {
+            leaveOrphan(storage, String(i), Date.now());
+          }
+        }
+
+        // Reopen at the start of both tables. Two writes visit one full
+        // page each. Only the Durable Object cursor counts index reads.
+        const counter = new CountingStorage(storage);
+        const db = new Database(counter);
+        write(db);
+        const blobs = counter.rowsRead;
+        counter.reset();
+        write(db);
+        return { blobs, manifests: counter.rowsRead };
+      });
+
+    expect(await measure(true)).toEqual(await measure(false));
+  });
+
+  it("keeps both blobs and manifests exactly at the cutoff until the next millisecond", async () => {
+    await withDB((db) => {
+      const cutoff = Date.now() - SWEEP_GRACE_MS;
+      const old = leaveOrphan(db, "old", cutoff - 1);
+      const boundary = leaveOrphan(db, "boundary", cutoff);
+      const fresh = leaveOrphan(db, "fresh", cutoff + 1);
+
+      write(db);
+      write(db);
+      expect(hasBlob(db, old)).toBe(false);
+      expect(hasBlob(db, boundary)).toBe(true);
+      expect(count(db, "vfs_manifests")).toBe(3);
+
+      vi.advanceTimersByTime(1);
+      write(db);
+      write(db);
+      expect(hasBlob(db, boundary)).toBe(false);
+      expect(hasBlob(db, fresh)).toBe(true);
+      expect(count(db, "vfs_manifests")).toBe(2);
+    });
+  });
+
   it("drains a backlog of old orphans as writes happen, with no migration", async () => {
     await withDB(async (db) => {
       writeFileSync(db, "/keep.txt", new TextEncoder().encode("live"), {}, NOW);

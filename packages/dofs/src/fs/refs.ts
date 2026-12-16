@@ -176,11 +176,14 @@ function sweepStep(db: Database, state: RefState, budget: { bytes: number }): vo
   const cutoff = Date.now() - SWEEP_GRACE_MS;
   const manifests = state.sweepManifestsNext;
   state.sweepManifestsNext = !manifests;
+  // CASE skips the reference lookup for fresh rows. Keep the age check
+  // out of WHERE so even an all-fresh table takes one page, not a scan.
   const rows = manifests
     ? db.all<{ id: number; hash: Uint8Array; size: number; orphan: number }>(
         `SELECT rowid AS id, hash, size,
-                last_seen < ?
-                AND NOT EXISTS (SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = m.hash) AS orphan
+                CASE WHEN last_seen < ? THEN
+                  NOT EXISTS (SELECT 1 FROM vfs_nodes n WHERE n.manifest_hash = m.hash)
+                ELSE 0 END AS orphan
            FROM vfs_manifests m
           WHERE rowid > ?
           ORDER BY rowid
@@ -191,8 +194,9 @@ function sweepStep(db: Database, state: RefState, budget: { bytes: number }): vo
       )
     : db.all<{ id: number; hash: Uint8Array; size: number; orphan: number }>(
         `SELECT rowid AS id, hash, size,
-                last_seen < ?
-                AND NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash) AS orphan
+                CASE WHEN last_seen < ? THEN
+                  NOT EXISTS (SELECT 1 FROM vfs_chunks c WHERE c.hash = b.hash)
+                ELSE 0 END AS orphan
            FROM vfs_blobs b
           WHERE rowid > ?
           ORDER BY rowid
