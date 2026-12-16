@@ -332,6 +332,20 @@ the original and the receiver could not absorb it as a no-op. Since the
 target is fixed at creation, the window cannot grow underneath the
 estimate.
 
+The planner counts distinct live paths in the cursor window after applying
+ignore rules. If that count reaches the entry threshold, it knows to use a
+pack without reading chunk lists for the whole window. Otherwise it checks
+the coalesced entries, including deletes, and their unique object sizes.
+A push can use the first block from this pass while the operation, cursor,
+and local revision still match. A resumed push plans from durable state.
+
+A pull sends `probeOnly: true` to `fetchChangePack` to select a mode. The
+server returns an empty stream. It can report `drained: false` without
+selecting any entries if the live path count already calls for a pack.
+The probe never advances a cursor. Older servers ignore the flag and
+return a full pack, so the puller still cancels the stream and disposes
+the response. A pull already at its settled target skips this request.
+
 Pack framing is length-prefixed records inside the gzip stream, closed
 by a footer carrying the start cursor, block cursor, target, generation,
 counts, and a digest. A truncated or tampered pack is rejected as a

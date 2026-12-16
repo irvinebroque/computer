@@ -22,6 +22,7 @@ import {
   type BlockProfile,
   type ChangeCursor,
   type ChangeEntry,
+  type PlannedBlock,
   clearBlockMarker,
   compareChangeCursors,
   completeOperation,
@@ -37,7 +38,7 @@ import {
   PACK_THRESHOLD_BYTES,
   pinObjects,
   PACK_THRESHOLD_ENTRIES,
-  planBlock,
+  planBlockSync,
   pruneSkips,
   pushWindowIsEmpty,
   readFetchCursor,
@@ -193,12 +194,9 @@ function activeKey(backend: string, direction: SyncDirection): string {
 
 // Ask the source how big the window is, and pick a transport.
 //
-// The probe is a pack request bounded at the threshold: the source
-// plans the window once and reports the entry count it would carry.
-// Filling the probe is itself the signal that the window is at or past
-// the threshold, so this answers the mode question without draining a
-// window that may hold tens of thousands of entries. The probe's stream
-// is cancelled unread — only the counts matter here.
+// A probe only needs to know whether the next window fills the entry
+// or byte budget. Older peers still send a pack, so always cancel the
+// stream and dispose the response.
 async function selectPullMode(
   remote: SyncRPC,
   input: {
@@ -214,6 +212,10 @@ async function selectPullMode(
   const thresholdEntries = input.thresholdEntries ?? PACK_THRESHOLD_ENTRIES;
   const thresholdBytes = input.thresholdBytes ?? PACK_THRESHOLD_BYTES;
 
+  // The settled target includes buffered writes. A cursor inside its
+  // last revision may still have paths to pull.
+  if (compareChangeCursors(input.after, input.target) >= 0) return "entries";
+
   // A peer that predates pack transport keeps working in entry mode.
   if (typeof remote.fetchChangePack !== "function") return "entries";
 
@@ -224,6 +226,7 @@ async function selectPullMode(
     maxEntries: thresholdEntries,
     maxBytes: thresholdBytes,
     generation: input.generation,
+    probeOnly: true,
   });
   if (probe === undefined) return "entries";
   try {
@@ -622,9 +625,8 @@ async function nextPullBlock(
 // acknowledgment was lost, because the next block would start above
 // entries the receiver never applied.
 //
-// Push can capture its target inside the creation transaction — the
-// target is the local change head, so there is no remote call to wait
-// on and no 'capturing' phase.
+// Push captures its target locally. A write can still race the async
+// mode selection, so validate the first block before sending it.
 async function runPushBlock(
   db: Database,
   remote: SyncRPC,
@@ -632,29 +634,35 @@ async function runPushBlock(
   options: PushBlocksOptions,
 ): Promise<SyncProgress> {
   const now = options.now ?? (() => Date.now());
-  const profile = options.profile ?? DEFAULT_BLOCK_PROFILE;
+  const profile = { ...(options.profile ?? DEFAULT_BLOCK_PROFILE) };
+  const ignore = options.ignore?.slice();
+  let captured: { after: ChangeCursor; block: PlannedBlock } | undefined;
 
   const opened = openOperation(db, backend, "push", now());
   let operation = opened.operation;
 
   if (operation.status === "capturing") {
     pruneSkips(db, backend, "push", operation.generation);
-    // Push plans locally, so mode selection is a local probe rather
-    // than a remote round trip. selectMode returns the first block from
-    // the same pass, which is why this does not scan the window twice.
     const target = { rev: currentRev(db), path: null };
-    const decision = await selectMode(db, {
-      after: readPushCursor(db, backend),
-      through: target,
-      profile,
-      ...(options.ignore === undefined ? {} : { ignore: options.ignore }),
-      ...(options.thresholdEntries === undefined
-        ? {}
-        : { thresholdEntries: options.thresholdEntries }),
-      ...(options.thresholdBytes === undefined ? {} : { thresholdBytes: options.thresholdBytes }),
-    });
+    const after = readPushCursor(db, backend);
+    const decision =
+      compareChangeCursors(after, target) >= 0
+        ? undefined
+        : await selectMode(db, {
+            after,
+            through: target,
+            profile,
+            ...(ignore === undefined ? {} : { ignore }),
+            ...(options.thresholdEntries === undefined
+              ? {}
+              : { thresholdEntries: options.thresholdEntries }),
+            ...(options.thresholdBytes === undefined
+              ? {}
+              : { thresholdBytes: options.thresholdBytes }),
+          });
     // A peer without pack transport keeps receiving entry blocks.
-    const mode = typeof remote.applyChangePack === "function" ? decision.mode : "entries";
+    const mode =
+      decision && typeof remote.applyChangePack === "function" ? decision.mode : "entries";
     const promoted = fixTarget(db, backend, "push", operation.generation, { target, mode }, now());
     const current = readOperation(db, backend, "push");
     if (current === undefined) {
@@ -662,6 +670,16 @@ async function runPushBlock(
     }
     if (!promoted && current.status === "capturing") {
       throw new Error("sync: push target capture lost its generation");
+    }
+    if (
+      decision &&
+      promoted &&
+      current.generation === operation.generation &&
+      current.target !== undefined &&
+      compareChangeCursors(current.target, target) === 0 &&
+      current.blockAfter === undefined
+    ) {
+      captured = { after, block: decision.firstBlock };
     }
     operation = current;
   }
@@ -697,14 +715,19 @@ async function runPushBlock(
 
   markBlockStarted(db, backend, "push", operation.generation, after, now());
 
-  // Plan the block locally. planBlock owns the ordered-prefix and
-  // byte-bound rules, so push and pull select blocks identically.
-  const planned = await planBlock(db, {
-    after,
-    through: target,
-    profile: effectiveProfile,
-    ...(options.ignore === undefined ? {} : { ignore: options.ignore }),
-  });
+  // A write during selection may have reaped a blob the first block
+  // names. Replan from the durable cursor in that case, just as on
+  // resume. Do not await between validating the block and encoding or
+  // pinning its objects.
+  const planned =
+    captured && compareChangeCursors(captured.after, after) === 0 && currentRev(db) === target.rev
+      ? captured.block
+      : planBlockSync(db, {
+          after,
+          through: target,
+          profile: effectiveProfile,
+          ...(ignore === undefined ? {} : { ignore }),
+        });
 
   // Pack mode: one compressed stream carries the entries and every
   // object they reference, so no hasObjects probe or separate

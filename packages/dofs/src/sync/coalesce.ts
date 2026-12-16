@@ -37,8 +37,25 @@ export async function* coalesceChanges(
   after: ChangeCursor | number,
   options: CoalesceOptions = {},
 ): AsyncIterable<ChangeEntry> {
-  const ignore = options.ignore ?? [];
   const cursor = typeof after === "number" ? { rev: after, path: null } : after;
+  for (const entry of scanChanges(db, cursor, options).entries) yield entry;
+}
+
+type Candidate = { path: string; rev: number };
+
+// Live paths are a lower bound on the window when we scan it. Tombstones
+// may add names, but a deletion followed by a recreation must not count
+// twice. Only mode selection uses this estimate. Delivery still checks
+// the live revision of each path as it goes.
+export function scanChanges(
+  db: Database,
+  cursor: ChangeCursor,
+  options: CoalesceOptions,
+): {
+  livePaths: number;
+  entries: Iterable<ChangeEntry>;
+} {
+  const ignore = options.ignore ?? [];
   const through = options.through;
 
   // Build the per-path candidate set in two passes, keeping the
@@ -46,7 +63,6 @@ export async function* coalesceChanges(
   // after a tombstone wins; a tombstone that landed after a write
   // wins; the highest rev is the rev we stamp on the wire and the
   // rev pullOnce checkpoints to.
-  type Candidate = { path: string; rev: number };
   const candidates = new Map<string, Candidate>();
 
   // Live mutations: every mkdir / writeFile / symlink bumps
@@ -85,6 +101,21 @@ export async function* coalesceChanges(
     }
   }
 
+  return {
+    livePaths: candidates.size,
+    entries: mergeTombstones(db, cursor, options, candidates, lowerRev),
+  };
+}
+
+function* mergeTombstones(
+  db: Database,
+  cursor: ChangeCursor,
+  options: CoalesceOptions,
+  candidates: Map<string, Candidate>,
+  lowerRev: number,
+): Iterable<ChangeEntry> {
+  const ignore = options.ignore ?? [];
+  const through = options.through;
   // Tombstones: each rm appends a row to vfs_changes with the
   // post-bump rev. The highest rev per path wins (a path can be
   // deleted-recreated-deleted; we want the last rm's rev).

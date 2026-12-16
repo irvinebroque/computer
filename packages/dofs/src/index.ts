@@ -60,7 +60,13 @@ export type {
   PlannedBlock,
   SelectModeRequest,
 } from "./sync/blocks";
-export { PACK_THRESHOLD_BYTES, PACK_THRESHOLD_ENTRIES, planBlock, selectMode } from "./sync/blocks";
+export {
+  PACK_THRESHOLD_BYTES,
+  PACK_THRESHOLD_ENTRIES,
+  planBlock,
+  planBlockSync,
+  selectMode,
+} from "./sync/blocks";
 export type {
   DecodeChangePackOptions,
   DecodedChangePack,

@@ -115,6 +115,9 @@ export interface SyncRPC {
     maxEntries: number;
     maxBytes: number;
     generation: string;
+    // Mode selection needs only the counts. Older servers ignore
+    // this flag, so the caller still cancels and disposes the stream.
+    probeOnly?: boolean;
   }): Promise<{
     cursor: ChangeCursor;
     drained: boolean;

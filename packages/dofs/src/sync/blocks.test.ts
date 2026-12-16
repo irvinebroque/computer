@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { rm } from "../fs/rm";
 import { withDB } from "../fs/with-db";
 import { writeFile } from "../fs/writeFile";
@@ -306,6 +306,25 @@ describe("block planner", () => {
           "/f0001.txt",
           "/f0002.txt",
         ]);
+      });
+    });
+
+    it("keeps the byte-bounded prefix without scanning the window again", async () => {
+      await withDB(async (db) => {
+        await seedFiles(db, 6, 8);
+        const request = {
+          after: { rev: 0, path: null },
+          through: { rev: currentRev(db), path: null },
+          profile: { maxEntries: 4, maxBytes: 16 },
+        };
+        const expected = await planBlock(db, request);
+        const reads = vi.spyOn(db, "all");
+        const decision = await selectMode(db, { ...request, thresholdEntries: 5 });
+        expect(decision.mode).toBe("pack");
+        expect(decision.firstBlock).toEqual(expected);
+        expect(
+          reads.mock.calls.filter(([sql]) => sql.includes("FROM vfs_chunks")).length,
+        ).toBeLessThanOrEqual(6);
       });
     });
 

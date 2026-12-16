@@ -13,7 +13,7 @@
 
 import type { Database } from "../storage";
 import type { ChangeEntry } from "./changes";
-import { coalesceChanges } from "./coalesce";
+import { scanChanges } from "./coalesce";
 import type { BlockProfile, SyncMode } from "./operations";
 import type { ChangeCursor } from "./watermarks";
 
@@ -53,6 +53,10 @@ export interface PlanBlockRequest {
   readonly through: ChangeCursor;
   readonly profile: BlockProfile;
   readonly ignore?: string[];
+  // A pull mode probe can stop without selecting any entries as soon
+  // as the live path count proves the window needs a pack. Its cursor
+  // must never be used to acknowledge delivery.
+  readonly probeOnly?: boolean;
 }
 
 function toHex(bytes: Uint8Array): string {
@@ -76,56 +80,13 @@ function objectsOf(entry: ChangeEntry): BlockObject[] {
 // that rule a file larger than the budget would be selected, rejected
 // for being oversized, and retried at the same cursor forever.
 export async function planBlock(db: Database, request: PlanBlockRequest): Promise<PlannedBlock> {
-  const { after, through, profile } = request;
-  const entries: ChangeEntry[] = [];
-  const objects: BlockObject[] = [];
-  const seen = new Set<string>();
-  let objectBytes = 0;
-  let drained = true;
+  return planBlockSync(db, request);
+}
 
-  const options = request.ignore === undefined ? { through } : { through, ignore: request.ignore };
-
-  for await (const entry of coalesceChanges(db, after, options)) {
-    if (entries.length >= profile.maxEntries) {
-      // The window still has entries the profile cannot carry, so the
-      // operation is not finished at this cursor.
-      drained = false;
-      break;
-    }
-
-    // Cost this entry against objects the block does not already
-    // carry. Two paths sharing content cost bytes once.
-    const candidates = objectsOf(entry).filter((o) => !seen.has(toHex(o.hash)));
-    const unique = new Map<string, BlockObject>();
-    for (const object of candidates) unique.set(toHex(object.hash), object);
-    let addedBytes = 0;
-    for (const object of unique.values()) addedBytes += object.size;
-
-    if (entries.length > 0 && objectBytes + addedBytes > profile.maxBytes) {
-      drained = false;
-      break;
-    }
-
-    entries.push(entry);
-    for (const [key, object] of unique) {
-      seen.add(key);
-      objects.push(object);
-      objectBytes += object.size;
-    }
-  }
-
-  // A drained window means every change through the target was
-  // offered, so the cursor jumps to the target itself. That is what
-  // lets an operation complete on a cursor whose rev carries no
-  // entries of its own.
-  const last = entries[entries.length - 1];
-  const cursor: ChangeCursor = drained
-    ? through
-    : last === undefined
-      ? after
-      : { rev: last.rev, path: last.path };
-
-  return { entries, objects, objectBytes, cursor, drained };
+// The sender must pin or encode the selected objects before yielding.
+// A concurrent overwrite can otherwise reap a chunk named by the block.
+export function planBlockSync(db: Database, request: PlanBlockRequest): PlannedBlock {
+  return planWindow(db, request).firstBlock;
 }
 
 export interface SelectModeRequest extends PlanBlockRequest {
@@ -137,49 +98,80 @@ export interface SelectModeRequest extends PlanBlockRequest {
 
 export interface ModeDecision {
   readonly mode: SyncMode;
-  // The planning pass that answered the mode question is also the
-  // first block, so a large operation does not scan its window twice
-  // before transferring anything. See Q3 in
-  // docs/decisions/sync-operations.md.
   readonly firstBlock: PlannedBlock;
 }
 
-// Decide entry versus pack mode for a whole operation, and return the
-// first block from the same pass.
-//
-// The probe reads up to `max(profile.maxEntries, thresholdEntries)`
-// entries. Filling the probe is itself the signal that the window is
-// at or past the entry threshold, so the question is answered without
-// draining a window that may hold 44,000 entries. Only metadata is
-// buffered; object payloads are never held here.
-//
-// The mode is fixed for the operation's life. A block's encoding must
-// not depend on when it was requested or a replayed block would not
-// match the original, so a wrong estimate is not corrected mid-flight.
-// The target is fixed at creation, so the window cannot grow under the
-// estimate.
+// The mode is fixed for the life of the operation. Only the first
+// block is kept. If it fills before we know the mode, keep counting
+// unique bytes and entries without buffering the rest of the window.
 export async function selectMode(db: Database, request: SelectModeRequest): Promise<ModeDecision> {
-  const thresholdEntries = request.thresholdEntries ?? PACK_THRESHOLD_ENTRIES;
-  const thresholdBytes = request.thresholdBytes ?? PACK_THRESHOLD_BYTES;
-
-  // Probe wide enough to answer the threshold question, but never
-  // narrower than one block, so the probe's prefix is reusable as the
-  // first block.
-  const probeEntries = Math.max(request.profile.maxEntries, thresholdEntries);
-  const probe = await planBlock(db, {
-    ...request,
-    profile: { maxEntries: probeEntries, maxBytes: Number.MAX_SAFE_INTEGER },
+  return planWindow(db, request, {
+    maxEntries: request.thresholdEntries ?? PACK_THRESHOLD_ENTRIES,
+    maxBytes: request.thresholdBytes ?? PACK_THRESHOLD_BYTES,
   });
+}
 
-  const crossed = probe.entries.length >= thresholdEntries || probe.objectBytes >= thresholdBytes;
+function planWindow(
+  db: Database,
+  request: PlanBlockRequest,
+  thresholds?: BlockProfile,
+): ModeDecision {
+  const { after, through, profile } = request;
+  const entries: ChangeEntry[] = [];
+  const objects: BlockObject[] = [];
+  const seen = new Set<string>();
+  let objectBytes = 0;
+  let drained = true;
+  let windowEntries = 0;
+  let windowBytes = 0;
+  const options = request.ignore === undefined ? { through } : { through, ignore: request.ignore };
+  const window = scanChanges(db, after, options);
+  if (request.probeOnly && window.livePaths >= profile.maxEntries) {
+    return {
+      mode: "pack",
+      firstBlock: { entries, objects, objectBytes, cursor: after, drained: false },
+    };
+  }
+  const reachedThreshold = () =>
+    thresholds !== undefined &&
+    (window.livePaths >= thresholds.maxEntries ||
+      windowEntries >= thresholds.maxEntries ||
+      windowBytes >= thresholds.maxBytes);
 
-  // Re-derive the first block under the real profile. When the probe
-  // already fits the profile it *is* the first block and no second
-  // pass happens.
-  const fits =
-    probe.entries.length <= request.profile.maxEntries &&
-    probe.objectBytes <= request.profile.maxBytes;
-  const firstBlock = fits ? probe : await planBlock(db, request);
+  for (const entry of window.entries) {
+    // One more entry proves the block did not drain the window.
+    if (entries.length >= profile.maxEntries) drained = false;
+    if (!drained && (thresholds === undefined || reachedThreshold())) break;
 
-  return { mode: crossed ? "pack" : "entries", firstBlock };
+    windowEntries++;
+    const added: BlockObject[] = [];
+    for (const object of objectsOf(entry)) {
+      const key = toHex(object.hash);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      windowBytes += object.size;
+      if (drained) added.push(object);
+    }
+
+    // The first entry always fits. Later entries must fit in full.
+    if (entries.length > 0 && windowBytes > profile.maxBytes) drained = false;
+    if (drained) {
+      entries.push(entry);
+      for (const object of added) objects.push(object);
+      objectBytes = windowBytes;
+    } else if (thresholds === undefined || reachedThreshold()) {
+      break;
+    }
+  }
+
+  const last = entries[entries.length - 1];
+  const cursor = drained
+    ? through
+    : last === undefined
+      ? after
+      : { rev: last.rev, path: last.path };
+  return {
+    mode: reachedThreshold() ? "pack" : "entries",
+    firstBlock: { entries, objects, objectBytes, cursor, drained },
+  };
 }
