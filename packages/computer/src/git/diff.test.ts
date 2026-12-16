@@ -257,6 +257,65 @@ describe("diffWith ref-to-ref and path filtering", () => {
     });
   }
 
+  it("reads only changed blobs and skips unchanged subtrees", async () => {
+    await init();
+    await commitFile("vendor/keep.txt", "vendor\n", "vendor");
+    await commitFile("keep.txt", "same\n", "keep");
+    const ref = await commitFile("edit.txt", "old\n", "before");
+    const to = await commitFile("edit.txt", "edited\n", "after");
+
+    const readBlob = vi.spyOn(git, "readBlob");
+    const readTree = vi.spyOn(git, "readTree");
+    try {
+      expect(await runRefDiff({ ref, to })).toContain("+edited");
+      expect(readBlob).toHaveBeenCalledTimes(2);
+      for (const [args] of readBlob.mock.calls) expect(args.filepath).toBeUndefined();
+      expect(readTree).toHaveBeenCalledTimes(2);
+
+      readBlob.mockClear();
+      expect(await runRefDiff({ ref: "HEAD", to })).toBe("");
+      expect(readBlob).not.toHaveBeenCalled();
+    } finally {
+      readBlob.mockRestore();
+      readTree.mockRestore();
+    }
+  });
+
+  it("compares the resolved commits even if a branch moves", async () => {
+    await init();
+    const ref = await commitFile("old.txt", "old\n", "before");
+    await commitFile("new.txt", "added\n", "after");
+    const resolveRef = git.resolveRef;
+    const moving = vi.spyOn(git, "resolveRef").mockImplementation(async (args) => {
+      const oid = await resolveRef(args);
+      if (args.ref === "main") {
+        await git.writeRef({
+          fs: memfs,
+          dir: DIR,
+          ref: "refs/heads/main",
+          value: ref,
+          force: true,
+        });
+      }
+      return oid;
+    });
+    try {
+      expect(await runRefDiff({ ref, to: "main" })).toContain("+added");
+    } finally {
+      moving.mockRestore();
+    }
+  });
+
+  it("distinguishes unknown refs from missing Git objects", async () => {
+    await init();
+    const ref = await commitFile("a", "text", "before");
+    expect(await runRefDiff({ ref, to: "missing" })).toBe("");
+    const missing = "1".repeat(40);
+    await expect(runRefDiff({ ref: missing, to: missing })).rejects.toMatchObject({
+      code: "NotFoundError",
+    });
+  });
+
   it("diffs committed -> committed, ignoring the working tree", async () => {
     await init();
     const first = await commitFile("a.txt", "alpha\n", "v1");
@@ -410,6 +469,74 @@ describe("diffSummaryWith (real isomorphic-git + memfs)", () => {
     await memfs.promises.unlink(`${DIR}/empty.txt`);
     const entries = await summary();
     expect(entries).toEqual([{ path: "empty.txt", status: "D", insertions: 0, deletions: 0 }]);
+  });
+
+  it("keeps both sides of file and directory swaps in path order", async () => {
+    await init();
+    const repo = { fs: memfs, dir: DIR };
+    const oid = await git.writeBlob({ ...repo, blob: new TextEncoder().encode("line\n") });
+    const file = { mode: "100644", type: "blob" as const, oid };
+    const child = await git.writeTree({ ...repo, tree: [{ ...file, path: "x" }] });
+    const folder = { mode: "040000", type: "tree" as const, oid: child };
+    const ref = await git.writeTree({
+      ...repo,
+      tree: [
+        { ...file, path: "a" },
+        { ...folder, path: "b" },
+      ],
+    });
+    const to = await git.writeTree({
+      ...repo,
+      tree: [
+        { ...folder, path: "a" },
+        { ...file, path: "a.txt" },
+        { ...file, path: "b" },
+      ],
+    });
+    const opts = { ...repo, ref, to, createPatch, readFile: async () => "" };
+    const entries = await diffSummaryWith({ ...opts, git: isomorphicGit });
+    expect(entries.map(({ path, status }) => [path, status])).toEqual([
+      ["a", "D"],
+      ["a.txt", "A"],
+      ["a/x", "A"],
+      ["b", "A"],
+      ["b/x", "D"],
+    ]);
+    const paths = ["./a/", "b/x"];
+    const filtered = await diffSummaryWith({ ...opts, git: isomorphicGit, paths });
+    expect(filtered).toEqual([entries[0], entries[2], entries[4]]);
+    const legacy = { ...isomorphicGit, readTree: undefined };
+    expect(await diffSummaryWith({ ...opts, git: legacy, paths })).toEqual(filtered);
+  });
+
+  it("compares decoded link targets and ignores mode-only and equivalent text changes", async () => {
+    await init();
+    const repo = { fs: memfs, dir: DIR };
+    const plain = await git.writeBlob({ ...repo, blob: new TextEncoder().encode("target") });
+    const bom = await git.writeBlob({ ...repo, blob: new TextEncoder().encode("\ufefftarget") });
+    const other = await git.writeBlob({ ...repo, blob: new TextEncoder().encode("other") });
+    const file = { mode: "100644", type: "blob" as const, oid: plain };
+    const ref = await git.writeTree({
+      ...repo,
+      tree: [
+        { ...file, path: "link", mode: "120000" },
+        { ...file, path: "script" },
+        { ...file, path: "text" },
+      ],
+    });
+    const to = await git.writeTree({
+      ...repo,
+      tree: [
+        { ...file, path: "link", mode: "120000", oid: other },
+        { ...file, path: "script", mode: "100755" },
+        { ...file, path: "text", oid: bom },
+        { mode: "160000", type: "commit", path: "submodule", oid: "1".repeat(40) },
+      ],
+    });
+    expect(await summary({ ref, to })).toEqual([
+      { path: "link", status: "M", insertions: 1, deletions: 1 },
+      { path: "submodule", status: "A", insertions: 0, deletions: 0 },
+    ]);
   });
 
   it("reports added and deleted files between two commits", async () => {
