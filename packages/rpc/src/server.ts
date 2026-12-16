@@ -17,7 +17,7 @@ import {
   fetchObjects,
   hasObjects,
   materialiseChange,
-  planBlock,
+  planBlockSync,
   readFetchCursor,
   readWatermark,
   stageBlob,
@@ -258,7 +258,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
         ? input.through
         : snapshotCursor;
 
-    const block = await planBlock(this.db, {
+    const block = planBlockSync(this.db, {
       after,
       through: target,
       profile: { maxEntries: input.maxEntries, maxBytes: input.maxBytes },

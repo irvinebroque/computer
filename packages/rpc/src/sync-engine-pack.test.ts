@@ -58,6 +58,48 @@ async function drain(iterable: AsyncIterable<SyncProgress>, limit = 200): Promis
   return seen;
 }
 
+describe("object lifetime while resuming a block", () => {
+  for (const [direction, mode] of [
+    ["push", "pack"],
+    ["push", "entries"],
+    ["pull", "pack"],
+  ] as const) {
+    it(`${direction} ${mode}: keeps a selected file alive through a concurrent overwrite`, async () => {
+      const source = makePeer();
+      const receiver = makePeer();
+      try {
+        seed(source.db, 4);
+        const options = {
+          thresholdEntries: mode === "pack" ? 1 : 100,
+          profile: { maxEntries: 2, maxBytes: 1024 },
+        };
+        const blocks = () =>
+          direction === "push"
+            ? pushBlocks(source.db, receiver.rpc, options)
+            : pullBlocks(receiver.db, source.rpc, options);
+        for await (const first of blocks()) {
+          expect(first).toMatchObject({ entries: 2, mode, complete: false });
+          break;
+        }
+        const writer = new SQLiteWorkspaceProvider(source.db);
+        const reader = new SQLiteWorkspaceProvider(receiver.db);
+        const path = "/f002.txt";
+        const original = writer.readFileSync(path, "utf8");
+        const resumed = drain(blocks());
+        writer.writeFileSync(path, "replacement");
+        const progress = await resumed;
+        expect(progress.at(-1)?.complete).toBe(true);
+        expect(reader.readFileSync(path, "utf8")).toBe(original);
+        await drain(blocks());
+        expect(reader.readFileSync(path, "utf8")).toBe("replacement");
+      } finally {
+        source.close();
+        receiver.close();
+      }
+    });
+  }
+});
+
 describe("mode selection", () => {
   it("replans if a rewrite during capture reaps the selected bytes", async () => {
     const local = makePeer();

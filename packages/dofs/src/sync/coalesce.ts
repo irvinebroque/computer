@@ -38,7 +38,7 @@ export async function* coalesceChanges(
   options: CoalesceOptions = {},
 ): AsyncIterable<ChangeEntry> {
   const cursor = typeof after === "number" ? { rev: after, path: null } : after;
-  yield* scanChanges(db, cursor, options).entries;
+  for (const entry of scanChanges(db, cursor, options).entries) yield entry;
 }
 
 type Candidate = { path: string; rev: number };
@@ -53,7 +53,7 @@ export function scanChanges(
   options: CoalesceOptions,
 ): {
   livePaths: number;
-  entries: AsyncIterable<ChangeEntry>;
+  entries: Iterable<ChangeEntry>;
 } {
   const ignore = options.ignore ?? [];
   const through = options.through;
@@ -107,13 +107,13 @@ export function scanChanges(
   };
 }
 
-async function* mergeTombstones(
+function* mergeTombstones(
   db: Database,
   cursor: ChangeCursor,
   options: CoalesceOptions,
   candidates: Map<string, Candidate>,
   lowerRev: number,
-): AsyncIterable<ChangeEntry> {
+): Iterable<ChangeEntry> {
   const ignore = options.ignore ?? [];
   const through = options.through;
   // Tombstones: each rm appends a row to vfs_changes with the

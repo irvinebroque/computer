@@ -80,7 +80,13 @@ function objectsOf(entry: ChangeEntry): BlockObject[] {
 // that rule a file larger than the budget would be selected, rejected
 // for being oversized, and retried at the same cursor forever.
 export async function planBlock(db: Database, request: PlanBlockRequest): Promise<PlannedBlock> {
-  return (await planWindow(db, request)).firstBlock;
+  return planBlockSync(db, request);
+}
+
+// The sender must pin or encode the selected objects before yielding.
+// A concurrent overwrite can otherwise reap a chunk named by the block.
+export function planBlockSync(db: Database, request: PlanBlockRequest): PlannedBlock {
+  return planWindow(db, request).firstBlock;
 }
 
 export interface SelectModeRequest extends PlanBlockRequest {
@@ -98,18 +104,18 @@ export interface ModeDecision {
 // The mode is fixed for the life of the operation. Only the first
 // block is kept. If it fills before we know the mode, keep counting
 // unique bytes and entries without buffering the rest of the window.
-export function selectMode(db: Database, request: SelectModeRequest): Promise<ModeDecision> {
+export async function selectMode(db: Database, request: SelectModeRequest): Promise<ModeDecision> {
   return planWindow(db, request, {
     maxEntries: request.thresholdEntries ?? PACK_THRESHOLD_ENTRIES,
     maxBytes: request.thresholdBytes ?? PACK_THRESHOLD_BYTES,
   });
 }
 
-async function planWindow(
+function planWindow(
   db: Database,
   request: PlanBlockRequest,
   thresholds?: BlockProfile,
-): Promise<ModeDecision> {
+): ModeDecision {
   const { after, through, profile } = request;
   const entries: ChangeEntry[] = [];
   const objects: BlockObject[] = [];
@@ -132,7 +138,7 @@ async function planWindow(
       windowEntries >= thresholds.maxEntries ||
       windowBytes >= thresholds.maxBytes);
 
-  for await (const entry of window.entries) {
+  for (const entry of window.entries) {
     // One more entry proves the block did not drain the window.
     if (entries.length >= profile.maxEntries) drained = false;
     if (!drained && (thresholds === undefined || reachedThreshold())) break;

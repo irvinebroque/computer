@@ -38,7 +38,7 @@ import {
   PACK_THRESHOLD_BYTES,
   pinObjects,
   PACK_THRESHOLD_ENTRIES,
-  planBlock,
+  planBlockSync,
   pruneSkips,
   pushWindowIsEmpty,
   readFetchCursor,
@@ -722,7 +722,7 @@ async function runPushBlock(
   const planned =
     captured && compareChangeCursors(captured.after, after) === 0 && currentRev(db) === target.rev
       ? captured.block
-      : await planBlock(db, {
+      : planBlockSync(db, {
           after,
           through: target,
           profile: effectiveProfile,
