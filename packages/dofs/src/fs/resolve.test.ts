@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 
 import { ROOT_INODE } from "../schema/index";
-import type { Database } from "../storage";
-import { resolveInode } from "./resolve";
+import { Database } from "../storage";
+import { RecordingStorage } from "../testing-recording";
+import { resolveInode, resolveInodeWithoutSymlinks } from "./resolve";
 import { withDB } from "./with-db";
 
 // Convenience: insert a node row and a dirent under a given parent.
@@ -72,6 +73,22 @@ describe("resolveInode", () => {
         mtime: 7,
         size: 0,
       });
+    });
+  });
+
+  it("looks up each directory entry by both parent and name", async () => {
+    // Capture the resolver's own query. A search by parent alone visits
+    // every child, even when the path ends at the directory itself.
+    const storage = new RecordingStorage();
+    resolveInodeWithoutSymlinks(new Database(storage), "/wide/child");
+    const [{ query, bindings }] = storage.statements;
+
+    await withDB((db) => {
+      const plan = db
+        .all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...bindings)
+        .map((row) => row.detail)
+        .join(" | ");
+      expect(plan).toContain("parent_inode=? AND name=?");
     });
   });
 

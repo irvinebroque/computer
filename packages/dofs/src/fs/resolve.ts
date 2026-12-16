@@ -157,6 +157,9 @@ type CteResolution =
 // touches is returned so the caller can detect any symlink and fall
 // back.
 function resolveViaCte(db: Database, parts: string[]): CteResolution {
+  // CROSS JOIN keeps SQLite from reordering the walk. Read the next
+  // segment before looking up (parent_inode, name), or SQLite can scan
+  // every child of the directory before checking the name.
   const rows = db.all<CteRow>(
     `WITH RECURSIVE
        segs(level, name) AS (
@@ -169,9 +172,9 @@ function resolveViaCte(db: Database, parts: string[]): CteResolution {
          UNION ALL
          SELECT w.level + 1, n.inode, n.type, n.mode, n.mtime, n.size, n.link_target
            FROM walk w
-           JOIN segs s ON s.level = w.level
-           JOIN vfs_dirents d ON d.parent_inode = w.inode AND d.name = s.name
-           JOIN vfs_nodes n ON n.inode = d.child_inode
+           CROSS JOIN segs s ON s.level = w.level
+           CROSS JOIN vfs_dirents d ON d.parent_inode = w.inode AND d.name = s.name
+           CROSS JOIN vfs_nodes n ON n.inode = d.child_inode
           WHERE w.type = 'dir'
        )
      SELECT level, inode, type, mode, mtime, size, link_target
