@@ -235,6 +235,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
     maxEntries: number;
     maxBytes: number;
     generation: string;
+    probeOnly?: boolean;
   }): Promise<{
     cursor: ChangeCursor;
     drained: boolean;
@@ -261,6 +262,7 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
       after,
       through: target,
       profile: { maxEntries: input.maxEntries, maxBytes: input.maxBytes },
+      probeOnly: input.probeOnly === true,
       ...(ignore === undefined ? {} : { ignore }),
     });
 
@@ -269,12 +271,19 @@ class SyncRPCServer extends RpcTarget implements SyncRPC {
       drained: block.drained,
       entryCount: block.entries.length,
       appliedPushCursor: readFetchCursor(this.db),
-      stream: encodeChangePack(this.db, {
-        block,
-        after,
-        target,
-        generation: input.generation,
-      }),
+      stream:
+        input.probeOnly === true
+          ? new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.close();
+              },
+            })
+          : encodeChangePack(this.db, {
+              block,
+              after,
+              target,
+              generation: input.generation,
+            }),
     };
   }
 

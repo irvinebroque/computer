@@ -1,14 +1,18 @@
 import {
   currentRev,
   Database,
+  fixTarget,
   initializeSchema,
+  openOperation,
   readFetchCursor,
   readOperation,
   readPushCursor,
   SQLiteWorkspaceProvider,
+  writeFetchCursor,
+  writePushCursor,
 } from "@cloudflare/dofs";
 import { SQLiteTestStorage } from "@cloudflare/dofs/testing";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import type { SyncRPC } from "./interface";
 import { createSyncServer } from "./server";
@@ -53,6 +57,226 @@ async function drain(iterable: AsyncIterable<SyncProgress>, limit = 200): Promis
   }
   return seen;
 }
+
+describe("mode selection", () => {
+  it("replans if a rewrite during capture reaps the selected bytes", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(local.db, 4);
+      const firstTarget = currentRev(local.db);
+      const fs = new SQLiteWorkspaceProvider(local.db);
+      // The target is fixed after selection, before the block is pinned.
+      const now = () => {
+        if (readOperation(local.db, "default", "push")?.status === "capturing") {
+          fs.writeFileSync("/f000.txt", "new bytes");
+        }
+        return 1000;
+      };
+      const [first] = await drain(pushBlocks(local.db, remote.rpc, { ...PACK_OPTIONS, now }));
+      expect(first).toMatchObject({ entries: 3, targetCursor: { rev: firstTarget, path: null } });
+      expect(names(remote.db)).not.toContain("f000.txt");
+      await drain(pushBlocks(local.db, remote.rpc));
+      expect(new SQLiteWorkspaceProvider(remote.db).readFileSync("/f000.txt", "utf8")).toBe(
+        "new bytes",
+      );
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("does not send an old prefix when another driver advances the cursor", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(local.db, 4);
+      const rev = currentRev(local.db);
+      const now = () => {
+        if (readOperation(local.db, "default", "push")?.status === "capturing") {
+          writePushCursor(local.db, { rev, path: "/f002.txt" });
+        }
+        return 1000;
+      };
+      const [first] = await drain(pushBlocks(local.db, remote.rpc, { ...PACK_OPTIONS, now }));
+      expect(first).toMatchObject({ entries: 1, complete: true });
+      expect(names(remote.db)).toEqual(["f003.txt"]);
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("uses the replacement generation's shorter target", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(local.db, 4);
+      const target = { rev: currentRev(local.db) - 1, path: null };
+      const now = () => {
+        if (readOperation(local.db, "default", "push")?.status === "capturing") {
+          const { operation } = openOperation(local.db, "default", "push");
+          fixTarget(local.db, "default", "push", operation.generation, { target, mode: "entries" });
+        }
+        return 1000;
+      };
+      const [first] = await drain(pushBlocks(local.db, remote.rpc, { ...PACK_OPTIONS, now }));
+      expect(first).toMatchObject({ mode: "entries", entries: 3, cursor: target });
+      expect(names(remote.db)).not.toContain("f003.txt");
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("does not treat a cursor inside the settled revision as idle", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(remote.db, 4);
+      writeFetchCursor(local.db, { rev: currentRev(remote.db), path: "/f002.txt" });
+      const [progress] = await drain(pullBlocks(local.db, remote.rpc, { thresholdEntries: 1 }));
+      expect(progress).toMatchObject({ entries: 1, mode: "pack", complete: true });
+      expect(names(local.db)).toEqual(["f003.txt"]);
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("cancels and disposes a full probe returned by an older pack server", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(remote.db, 4);
+      const fetch = remote.rpc.fetchChangePack?.bind(remote.rpc);
+      if (!fetch) throw new Error("expected a pack server");
+      const dispose = vi.fn<() => void>();
+      let probe: ReadableStream<Uint8Array> | undefined;
+      vi.spyOn(remote.rpc, "fetchChangePack").mockImplementation(
+        async ({ probeOnly, ...input }) => {
+          const result = await fetch(input);
+          if (!probeOnly) return result;
+          probe = result.stream;
+          return { ...result, [Symbol.dispose]: dispose };
+        },
+      );
+      const [progress] = await drain(pullBlocks(local.db, remote.rpc, PACK_OPTIONS));
+      expect(progress.mode).toBe("pack");
+      expect(dispose).toHaveBeenCalledOnce();
+      expect(probe).toBeDefined();
+      const reader = probe?.getReader();
+      try {
+        expect((await reader?.read())?.done).toBe(true);
+      } finally {
+        reader?.releaseLock();
+      }
+      expect(names(local.db)).toEqual(names(remote.db));
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("counts only visible names and still works with an entry-only peer", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(remote.db, 3);
+      const [visible] = await drain(
+        pullBlocks(local.db, remote.rpc, { ...PACK_OPTIONS, ignore: ["f001.txt"] }),
+      );
+      expect(visible).toMatchObject({ entries: 2, mode: "entries" });
+      expect(names(local.db)).toEqual(["f000.txt", "f002.txt"]);
+      Object.defineProperty(remote.rpc, "fetchChangePack", { value: undefined });
+      seed(remote.db, 5);
+      const [legacy] = await drain(pullBlocks(local.db, remote.rpc, { thresholdEntries: 1 }));
+      expect(legacy.mode).toBe("entries");
+      expect(names(local.db)).toEqual(names(remote.db));
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  for (const direction of ["push", "pull"] as const) {
+    it(`${direction} only reads chunk lists through the first block once enough paths are live`, async () => {
+      const sender = makePeer();
+      const receiver = makePeer();
+      try {
+        seed(sender.db, 12);
+        const reads = vi.spyOn(sender.db, "all");
+        const options = { thresholdEntries: 10, profile: { maxEntries: 2, maxBytes: 1000 } };
+        const transfer =
+          direction === "push"
+            ? pushBlocks(sender.db, receiver.rpc, options)
+            : pullBlocks(receiver.db, sender.rpc, options);
+        for await (const progress of transfer) {
+          expect(progress).toMatchObject({ mode: "pack", entries: 2, complete: false });
+          break;
+        }
+        expect(names(receiver.db)).toEqual(["f000.txt", "f001.txt"]);
+        // Two selected files and one lookahead to distinguish an exact fit.
+        expect(
+          reads.mock.calls.filter(([sql]) => sql.includes("FROM vfs_chunks")).length,
+        ).toBeLessThanOrEqual(3);
+      } finally {
+        sender.close();
+        receiver.close();
+      }
+    });
+  }
+
+  it("reads each file's bytes only for delivery, never for a pull probe", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(remote.db, 4);
+      const reads = vi.spyOn(remote.db, "one");
+      const seen = await drain(pullBlocks(local.db, remote.rpc, PACK_OPTIONS));
+      expect(seen[0].mode).toBe("pack");
+      expect(names(local.db)).toEqual(names(remote.db));
+      expect(reads.mock.calls.filter(([sql]) => sql.includes("FROM vfs_blob_bytes"))).toHaveLength(
+        4,
+      );
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("does not request a pack for an already settled pull", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(remote.db, 1);
+      await drain(pullBlocks(local.db, remote.rpc));
+      const fetch = vi.spyOn(remote.rpc, "fetchChangePack");
+      const seen = await drain(pullBlocks(local.db, remote.rpc));
+      expect(seen[0]).toMatchObject({ entries: 0, complete: true });
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+
+  it("reads chunk lists just once to select and send the first push block", async () => {
+    const local = makePeer();
+    const remote = makePeer();
+    try {
+      seed(local.db, 4);
+      const reads = vi.spyOn(local.db, "all");
+      const [first] = await drain(pushBlocks(local.db, remote.rpc, PACK_OPTIONS));
+      expect(first).toMatchObject({ entries: 4, mode: "pack", complete: true });
+      expect(names(remote.db)).toEqual(names(local.db));
+      expect(reads.mock.calls.filter(([sql]) => sql.includes("FROM vfs_chunks"))).toHaveLength(4);
+    } finally {
+      local.close();
+      remote.close();
+    }
+  });
+});
 
 describe("pack mode pull", () => {
   it("selects pack mode once the window crosses the entry threshold", async () => {
