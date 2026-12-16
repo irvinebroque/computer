@@ -9,6 +9,7 @@
 // `diff` so both stay optional peer deps.
 
 import type { IsomorphicGitFSClient } from "./adapter";
+import type { IsomorphicGitReadsClient } from "./reads";
 import type { StatusMatrixRow } from "./status";
 
 /**
@@ -21,7 +22,7 @@ import type { StatusMatrixRow } from "./status";
  */
 export type StatusRow = StatusMatrixRow;
 
-/** Subset of isomorphic-git's API used to compute a working-tree diff. */
+/** Subset of isomorphic-git's API used to compute a diff. */
 export interface IsomorphicGitDiffClient {
   resolveRef(args: { fs: object; dir: string; ref: string }): Promise<string>;
   statusMatrix(args: {
@@ -32,11 +33,12 @@ export interface IsomorphicGitDiffClient {
     /** Prunes the worktree walk to these paths. Omit to walk it all. */
     filepaths?: string[];
   }): Promise<StatusMatrixRow[]>;
+  readTree?: IsomorphicGitReadsClient["readTree"];
   readBlob(args: {
     fs: object;
     dir: string;
     oid: string;
-    filepath: string;
+    filepath?: string;
     cache?: object;
   }): Promise<{ blob: Uint8Array; oid: string }>;
   listFiles?(args: { fs: object; dir: string; ref?: string }): Promise<string[]>;
@@ -144,7 +146,7 @@ export async function diffSummaryWith(opts: DiffWithDeps): Promise<DiffSummaryEn
 }
 
 // Shared traversal. Working-tree mode walks the status matrix;
-// ref-to-ref mode walks the union of both trees' files. Both
+// ref-to-ref mode compares committed trees. Both
 // yield `DiffEntry`s with each side's text resolved.
 async function collectDiffEntries(opts: DiffWithDeps): Promise<DiffEntry[]> {
   const dir = opts.dir ?? "/";
@@ -207,9 +209,6 @@ async function collectDiffEntries(opts: DiffWithDeps): Promise<DiffEntry[]> {
   return entries;
 }
 
-// Ref-to-ref collector. Walk the union of both commits' file
-// lists — git's own object database, no working-tree probes —
-// and resolve each path's blob in both commits.
 async function collectRefToRef(
   opts: DiffWithDeps,
   dir: string,
@@ -224,25 +223,106 @@ async function collectRefToRef(
   } catch {
     return [];
   }
-  const fromFiles = new Set(await listFilesAt(opts.git, opts.fs, dir, from));
-  const toFiles = new Set(await listFilesAt(opts.git, opts.fs, dir, to));
-  const union = new Set<string>([...fromFiles, ...toFiles]);
   const pathFilter = makePathFilter(opts.paths);
+  const readTree = opts.git.readTree?.bind(opts.git);
+  const byId =
+    readTree &&
+    (await changedFiles(
+      fromOid,
+      toOid,
+      (path) => pathFilter(path, true),
+      (oid) => readTree({ fs: opts.fs, dir, oid, cache: opts.cache }),
+    ));
+  const files = byId ?? new Map<string, FilePair>();
+  if (!byId) {
+    // Use path lookups for ambiguous names and clients without readTree.
+    if (!opts.git.listFiles) return [];
+    for (const path of await opts.git.listFiles({
+      fs: opts.fs,
+      dir,
+      ref: readTree ? fromOid : from,
+    })) {
+      files.set(path, { before: fromOid });
+    }
+    for (const path of await opts.git.listFiles({ fs: opts.fs, dir, ref: readTree ? toOid : to })) {
+      files.set(path, { ...files.get(path), after: toOid });
+    }
+  }
 
   const entries: DiffEntry[] = [];
-  for (const filepath of [...union].sort()) {
-    if (!pathFilter(filepath)) continue;
-    const inFrom = fromFiles.has(filepath);
-    const inTo = toFiles.has(filepath);
-    const a = inFrom
-      ? await readBlobAsText(opts.git, opts.fs, dir, fromOid, filepath, opts.cache)
+  for (const path of [...files.keys()].sort()) {
+    const file = files.get(path);
+    if (!file || !pathFilter(path)) continue;
+    const { before, after } = file;
+    const filepath = byId ? undefined : path;
+    const oldText = before
+      ? await readBlobAsText(opts.git, opts.fs, dir, before, filepath, opts.cache)
       : "";
-    const b = inTo ? await readBlobAsText(opts.git, opts.fs, dir, toOid, filepath, opts.cache) : "";
-    if (inFrom === inTo && a === b) continue;
-    const status: DiffEntry["status"] = !inFrom ? "A" : !inTo ? "D" : "M";
-    entries.push({ path: filepath, status, oldText: a, newText: b });
+    const newText = after
+      ? await readBlobAsText(opts.git, opts.fs, dir, after, filepath, opts.cache)
+      : "";
+    if (before && after && oldText === newText) continue;
+    const status = !before ? "A" : !after ? "D" : "M";
+    entries.push({ path, status, oldText, newText });
   }
   return entries;
+}
+
+interface FilePair {
+  before?: string;
+  after?: string;
+}
+
+// readTree peels commits and annotated tags. Each tree entry already
+// names the object to read, so no path lookup is needed.
+async function changedFiles(
+  fromOid: string,
+  toOid: string,
+  visitTree: (path: string) => boolean,
+  readTree: (oid: string) => ReturnType<IsomorphicGitReadsClient["readTree"]>,
+): Promise<Map<string, FilePair> | undefined> {
+  let ambiguous = false;
+  const files = new Map<string, FilePair>();
+  async function load(oid: string | undefined) {
+    const tree = oid ? (await readTree(oid)).tree : [];
+    const entries = new Map(tree.map((entry) => [entry.path, entry]));
+    // Distinct byte names can decode to the same string. A map keeps
+    // the last entry, but isomorphic-git resolves paths to the first.
+    if (entries.size !== tree.length) ambiguous = true;
+    return entries;
+  }
+
+  async function walk(
+    prefix: string,
+    from: string | undefined,
+    to: string | undefined,
+  ): Promise<void> {
+    const left = await load(from);
+    // resolveRef accepts a full ID without checking that it exists.
+    if (from === to || ambiguous) return;
+    const right = await load(to);
+    for (const name of new Set([...left.keys(), ...right.keys()])) {
+      if (ambiguous) return;
+      const a = left.get(name);
+      const b = right.get(name);
+      if (a?.oid === b?.oid) continue;
+      const path = prefix + name;
+      if ((a?.type === "tree" || b?.type === "tree") && visitTree(path)) {
+        await walk(
+          `${path}/`,
+          a?.type === "tree" ? a.oid : undefined,
+          b?.type === "tree" ? b.oid : undefined,
+        );
+      }
+      // A directory can replace a file or vice versa. Keep the file
+      // as well as its counterpart's children.
+      const before = a?.type === "tree" ? undefined : a?.oid;
+      const after = b?.type === "tree" ? undefined : b?.oid;
+      if (before || after) files.set(path, { before, after });
+    }
+  }
+  await walk("", fromOid, toOid);
+  return ambiguous ? undefined : files;
 }
 
 /**
@@ -268,16 +348,6 @@ function countChanges(patch: string): { insertions: number; deletions: number } 
   return { insertions, deletions };
 }
 
-async function listFilesAt(
-  git: IsomorphicGitDiffClient,
-  fs: object,
-  dir: string,
-  ref: string,
-): Promise<string[]> {
-  if (typeof git.listFiles !== "function") return [];
-  return git.listFiles({ fs, dir, ref });
-}
-
 // The `filepaths` form isomorphic-git wants: normalized, deduplicated,
 // and undefined when the caller asked for no scoping (so the library's
 // own default of ['.'] stands). An empty string normalizes to the repo
@@ -289,17 +359,21 @@ function normalizeFilepaths(paths: string[] | undefined): string[] | undefined {
   return out;
 }
 
-function makePathFilter(paths: string[] | undefined): (p: string) => boolean {
+function makePathFilter(paths: string[] | undefined): (p: string, tree?: boolean) => boolean {
   if (paths === undefined || paths.length === 0) return () => true;
   // Match either an exact path or a directory prefix. Globs are
   // not supported on this surface; the docs call this out
   // explicitly under the `diff` command reference.
   const exact = new Set(paths.map((p) => normalizePath(p)));
   const prefixes = [...exact].map((p) => `${p}/`);
-  return (candidate) => {
+  return (candidate, tree = false) => {
     const c = normalizePath(candidate);
     if (exact.has(c)) return true;
-    for (const prefix of prefixes) if (c.startsWith(prefix)) return true;
+    // Visit a directory if it contains a requested path, too.
+    const directory = tree ? `${c}/` : undefined;
+    for (const prefix of prefixes) {
+      if (c.startsWith(prefix) || (directory && prefix.startsWith(directory))) return true;
+    }
     return false;
   };
 }
@@ -317,7 +391,7 @@ async function readBlobAsText(
   fs: object,
   dir: string,
   oid: string,
-  filepath: string,
+  filepath: string | undefined,
   cache: object | undefined,
 ): Promise<string> {
   try {
