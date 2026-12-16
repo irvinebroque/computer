@@ -165,20 +165,20 @@ function resolveViaCte(db: Database, parts: string[]): CteResolution {
        walk(level, inode, type, mode, mtime, size, link_target) AS (
          SELECT 0, n.inode, n.type, n.mode, n.mtime, n.size, n.link_target
            FROM vfs_nodes n
-          WHERE n.inode = ?2
+          WHERE n.inode = ?
          UNION ALL
          SELECT w.level + 1, n.inode, n.type, n.mode, n.mtime, n.size, n.link_target
            FROM walk w
            CROSS JOIN vfs_dirents d ON d.parent_inode = w.inode
-                                   AND d.name = json_extract(?1, '$[' || w.level || ']')
+                                   AND d.name = json_extract(?, '$[' || w.level || ']')
            CROSS JOIN vfs_nodes n ON n.inode = d.child_inode
           WHERE w.type = 'dir'
        )
      SELECT level, inode, type, mode, mtime, size, link_target
        FROM walk
       ORDER BY level`,
-    JSON.stringify(parts),
     ROOT_INODE,
+    JSON.stringify(parts),
   );
 
   const depth = parts.length;

@@ -76,6 +76,22 @@ describe("resolveInode", () => {
     });
   });
 
+  it("works with SQLite adapters that bind only anonymous parameters by position", async () => {
+    await withDB((db) => {
+      const inode = addNode(db, ROOT_INODE, "file");
+      const positional = new Database({
+        sql: {
+          exec(query, ...bindings) {
+            // Some Node 22 and 24 releases treat ?1 and ?2 as named parameters.
+            if (/\?\d/.test(query)) throw new Error("column index out of range");
+            return db.sql.exec(query, ...bindings);
+          },
+        },
+      });
+      expect(resolveInodeWithoutSymlinks(positional, "/file")?.inode).toBe(inode);
+    });
+  });
+
   it("reads a bounded number of rows as a directory grows", async () => {
     await withDB((db) => {
       const dir = addNode(db, ROOT_INODE, "wide", { type: "dir" });
