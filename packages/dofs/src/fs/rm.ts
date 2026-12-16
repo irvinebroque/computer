@@ -4,9 +4,8 @@ import { incrementRev } from "../rev";
 import type { Database } from "../storage";
 import { recordDelete } from "../sync/changes";
 import { versionFingerprint } from "../sync/fingerprint";
-import { pathOf } from "../sync/paths";
 import { assertNotReadOnly } from "./mount-guard";
-import { resolveInode } from "./resolve";
+import { directEntry, mutationNode, mutationParent } from "./mutationPath";
 import { invalidateResolveExact, invalidateResolveSubtree } from "./resolveCache";
 import { unlinkDirent } from "./unlink";
 
@@ -97,7 +96,8 @@ function* walkPostOrder(
 }
 
 export function rm(db: Database, path: string, options: RmOptions): void {
-  const { parts, path: canonical } = canonicalizePath(path);
+  const entry = canonicalizePath(path);
+  const { parts, path: canonical, name } = entry;
 
   if (parts.length === 0) {
     // The workspace root is structural; refuse to delete it even with
@@ -114,7 +114,8 @@ export function rm(db: Database, path: string, options: RmOptions): void {
   const recursive = options.recursive === true;
 
   db.transactionSync(() => {
-    const node = resolveInode(db, canonical, { followSymlinks: false });
+    const direct = directEntry(db, entry);
+    const node = mutationNode(db, entry, direct);
     if (node === null) {
       if (force) return;
       throw createWorkspaceError("ENOENT", `no such path: ${canonical}`, canonical);
@@ -130,22 +131,11 @@ export function rm(db: Database, path: string, options: RmOptions): void {
       }
     }
 
-    // Resolve the entry's real path from its parent rather than from
-    // the inode: a hardlinked file has several names, and pathOf would
-    // pick an arbitrary one. Following symlinks on the parent lets a
-    // request through a symlinked directory land on the real container
-    // while still removing exactly the requested name.
-    const name = parts[parts.length - 1];
-    const parentPath = parts.length === 1 ? "/" : `/${parts.slice(0, -1).join("/")}`;
-    const parent = resolveInode(db, parentPath);
-    if (parent?.type !== "dir") {
+    const parent = mutationParent(db, entry, direct);
+    if (parent === undefined) {
       throw createWorkspaceError("ENOENT", `no such path: ${canonical}`, canonical);
     }
-    const parentReal = pathOf(db, parent.inode);
-    if (parentReal === null) {
-      throw createWorkspaceError("ENOENT", `no such path: ${canonical}`, canonical);
-    }
-    const realPath = parentReal === "/" ? `/${name}` : `${parentReal}/${name}`;
+    const { realPath } = parent;
     assertNotReadOnly(db, realPath);
 
     const rev = incrementRev(db);

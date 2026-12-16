@@ -14,6 +14,7 @@ import {
   assertNotInReadOnlyMount,
   assertNotReadOnly,
 } from "./mount-guard";
+import { lookupChild } from "./mutationPath";
 import { findPendingWriteBuffer } from "./pendingWriteBuffer";
 import { pinHashes } from "./pins";
 import { dropChunks, linkChunk, replaceChunk, setNodeManifest } from "./refs";
@@ -87,20 +88,11 @@ function resolveParent(
     // mount, whether or not the store has rows there.
     assertNotEnteringPassthrough(db, [...realParts, name], canonical);
     const parentInode = inodeStack[inodeStack.length - 1];
-    const child = db.one<{ child_inode: number }>(
-      "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
-      parentInode,
-      name,
-    );
-    if (child === undefined) {
+    const node = lookupChild(db, parentInode, name);
+    if (node === undefined) {
       throw createWorkspaceError("ENOENT", `parent directory missing: ${canonical}`, canonical);
     }
-    const node = db.one<{
-      inode: number;
-      type: "file" | "dir" | "symlink";
-      link_target: string | null;
-    }>("SELECT inode, type, link_target FROM vfs_nodes WHERE inode = ?", child.child_inode);
-    if (node === undefined) {
+    if (node.type === null) {
       throw createWorkspaceError("ENOENT", `dangling dirent: ${canonical}`, canonical);
     }
     if (node.type === "symlink") {
@@ -172,7 +164,7 @@ interface DirectWriteTarget {
   leafName: string;
   canonicalPath: string;
   ancestorInodes: number[];
-  existingInode?: number;
+  existing: ReturnType<typeof lookupChild>;
 }
 
 // Match resolveInode's Linux-compatible cap. Final symlinks are
@@ -231,17 +223,13 @@ function resolveDirectWriteTarget(
   const canonicalPath =
     parent.canonicalPath === "/" ? `/${leafName}` : `${parent.canonicalPath}/${leafName}`;
   assertNotReadOnly(db, canonicalPath);
-  const existing = db.one<{ child_inode: number }>(
-    "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
-    parent.inode,
-    leafName,
-  );
+  const existing = lookupChild(db, parent.inode, leafName);
   return {
     parentInode: parent.inode,
     leafName,
     canonicalPath,
     ancestorInodes: parent.ancestorInodes,
-    existingInode: existing?.child_inode,
+    existing,
   };
 }
 
@@ -258,7 +246,8 @@ function resolveWriteTarget(
 
   while (true) {
     const direct = resolveDirectWriteTarget(db, targetParts, targetCanonical, follows);
-    if (direct.existingInode === undefined) {
+    const node = direct.existing;
+    if (node === undefined) {
       return {
         kind: "create",
         parentInode: direct.parentInode,
@@ -270,11 +259,7 @@ function resolveWriteTarget(
       throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);
     }
 
-    const node = db.one<{ type: "file" | "dir" | "symlink"; link_target: string | null }>(
-      "SELECT type, link_target FROM vfs_nodes WHERE inode = ?",
-      direct.existingInode,
-    );
-    if (node === undefined) {
+    if (node.type === null) {
       throw createWorkspaceError("ENOENT", `dangling dirent: ${targetCanonical}`, targetCanonical);
     }
     if (node.type === "dir") {
@@ -287,7 +272,7 @@ function resolveWriteTarget(
     if (node.type !== "symlink") {
       return {
         kind: "existing",
-        inode: direct.existingInode,
+        inode: node.inode,
         canonicalPath: direct.canonicalPath,
       };
     }
@@ -725,7 +710,7 @@ export function createFileSync(
   const mtime = now();
 
   db.transactionSync(() => {
-    if (target.existingInode !== undefined) {
+    if (target.existing !== undefined) {
       throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);
     }
     const rev = incrementRev(db);
@@ -790,7 +775,7 @@ export function openWriteBufferForCreateSync(
   }
   const target = directTargetForPath(db, path);
   if (
-    target.existingInode !== undefined ||
+    target.existing !== undefined ||
     getPendingWriteBufferByPath(db, target.canonicalPath) !== undefined
   ) {
     throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);
