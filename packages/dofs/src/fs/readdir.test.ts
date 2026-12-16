@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 
+import { CountingStorage } from "../bench/counting-storage";
+import { Database } from "../storage";
 import { mkdir } from "./mkdir";
 import { readdir } from "./readdir";
+import { rename } from "./rename";
+import { symlink } from "./symlink";
 import { withDB } from "./with-db";
 import {
   openWriteBufferForCreateSync,
+  openWriteBufferSync,
   releaseWriteBufferSync,
   writeFile,
   writeRangeSync,
@@ -67,6 +72,96 @@ describe("readdir", () => {
         "c",
         "d",
       ]);
+    });
+  });
+
+  it.each([0, 1])("reads only the next page with %i entry of lookahead", async (extra) => {
+    await withDB(async (raw) => {
+      const counts = new CountingStorage(raw);
+      const db = new Database(counts);
+      for (let i = 0; i < 80; i += 1) {
+        await writeFile(db, `/file-${100 + i}`, "", {}, () => 0);
+      }
+      const expected = readdir(db, "/");
+      const limit = 4 + extra;
+      readdir(db, "/", { offset: 64, limit });
+      counts.reset();
+      const page = readdir(db, "/", { offset: 68, limit });
+      expect(page).toEqual(expected.slice(68, 68 + limit));
+      // Workerd counts every row visited, including the ones OFFSET skips.
+      // Only the directory, its revision and this page should be read.
+      expect(counts.rowsRead).toBeLessThanOrEqual(2 * limit + 3);
+      expect(counts.statements).toBe(2);
+    });
+  });
+
+  it("restarts at the requested offset after a rename through an alias", async () => {
+    await withDB(async (db) => {
+      mkdir(db, "/dir", {}, () => 0);
+      symlink(db, "/dir", "/alias", () => 0);
+      for (const name of ["a", "b", "c", "d"]) {
+        await writeFile(db, `/dir/${name}`, name, {}, () => 0);
+      }
+      readdir(db, "/dir", { limit: 2 });
+      expect(readdir(db, "/alias", { offset: 2, limit: 2 })[0]).toMatchObject({
+        name: "c",
+        parentPath: "/alias",
+      });
+
+      readdir(db, "/dir", { limit: 2 });
+      rename(db, "/alias/a", "/alias/z");
+      expect(readdir(db, "/dir", { offset: 2, limit: 2 }).map((e) => e.name)).toEqual(["d", "z"]);
+    });
+  });
+
+  it("refreshes lookahead metadata and accounts for pending names", async () => {
+    await withDB(async (db) => {
+      for (const name of ["a", "c", "e", "g"]) {
+        await writeFile(db, `/${name}`, name, {}, () => 0);
+      }
+      readdir(db, "/", { limit: 2 });
+      openWriteBufferSync(db, "/c");
+      writeRangeSync(db, "/c", new TextEncoder().encode("larger"), 0, {}, () => 1);
+      expect(readdir(db, "/", { offset: 1, limit: 2 })[0]).toMatchObject({ name: "c", size: 6 });
+
+      openWriteBufferForCreateSync(db, "/b", {}, () => 2);
+      expect(readdir(db, "/", { offset: 3, limit: 2 }).map((e) => e.name)).toEqual(["e", "g"]);
+      releaseWriteBufferSync(db, "/b", () => 3);
+      releaseWriteBufferSync(db, "/c", () => 4);
+    });
+  });
+
+  it("neither uses nor saves a position in a transaction that rolls back", async () => {
+    await withDB(async (db) => {
+      for (const name of ["a", "b", "c", "d"]) {
+        await writeFile(db, `/${name}`, name, {}, () => 0);
+      }
+      readdir(db, "/", { limit: 2 });
+      expect(() =>
+        db.transactionSync(() => {
+          db.run("UPDATE vfs_dirents SET name = 'z' WHERE name = 'a'");
+          expect(readdir(db, "/", { offset: 2, limit: 2 }).map((e) => e.name)).toEqual(["d", "z"]);
+          readdir(db, "/", { limit: 2 });
+          throw new Error("rollback");
+        }),
+      ).toThrow("rollback");
+      expect(readdir(db, "/", { offset: 2, limit: 2 }).map((e) => e.name)).toEqual(["c", "d"]);
+    });
+  });
+
+  it("skips dangling entries on arbitrary jumps and continues in UTF-8 order", async () => {
+    await withDB(async (db) => {
+      mkdir(db, "/other", {}, () => 0);
+      await writeFile(db, "/other/z", "", {}, () => 0);
+      for (const name of ["a", "b", "\uE000", "\u{10000}"]) {
+        await writeFile(db, `/${name}`, name, {}, () => 0);
+      }
+      db.run("INSERT INTO vfs_dirents (parent_inode, name, child_inode) VALUES (1, 'aa', -1)");
+      readdir(db, "/other", { limit: 1 });
+      expect(readdir(db, "/", { offset: 1, limit: 1 })[0].name).toBe("b");
+      expect(readdir(db, "/", { offset: 3, limit: 1 })[0].name).toBe("\uE000");
+      expect(readdir(db, "/", { offset: 4, limit: 1 })[0].name).toBe("\u{10000}");
+      expect(readdir(db, "/", { offset: 5, limit: 1 })).toEqual([]);
     });
   });
 
@@ -214,7 +309,6 @@ describe("readdir", () => {
     // rows; symlinks were invisible. The dirent shape now carries
     // an explicit isSymbolicLink flag so just-bash and other
     // adapters can branch on the type without a follow-up lstat.
-    const { symlink } = await import("./symlink");
     await withDB(async (db) => {
       await writeFile(db, "/target", "x", {}, () => 0);
       symlink(db, "/target", "/link", () => 0);
