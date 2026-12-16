@@ -4,8 +4,8 @@ import { incrementRev } from "../rev";
 import type { Database } from "../storage";
 import { recordDelete } from "../sync/changes";
 import { versionFingerprint } from "../sync/fingerprint";
-import { pathOf } from "../sync/paths";
 import { assertNotReadOnly } from "./mount-guard";
+import { directEntry, mutationNode, mutationParent } from "./mutationPath";
 import { resolveInode } from "./resolve";
 import { invalidateResolveExact, invalidateResolveSubtree } from "./resolveCache";
 import { unlinkDirent } from "./unlink";
@@ -13,65 +13,68 @@ import { unlinkDirent } from "./unlink";
 type NodeType = "file" | "dir" | "symlink";
 
 export function rename(db: Database, oldPath: string, newPath: string): void {
-  const { path: oldCanonical } = canonicalizePath(oldPath);
-  const { parts: newParts, path: newCanonical } = canonicalizePath(newPath);
+  renameImpl(db, oldPath, newPath, false);
+}
 
-  if (oldCanonical === "/") {
-    throw createWorkspaceError("EINVAL", "cannot rename root", oldCanonical);
-  }
-  if (newParts.length === 0) {
-    throw createWorkspaceError("EINVAL", "cannot rename onto root", newCanonical);
-  }
+// Without any write buffers the provider has nothing to flush or evict.
+// It still has to check both paths for symlink loops and mount crossings
+// before checking for a missing source, in source then destination order.
+export function renameUnbuffered(db: Database, oldPath: string, newPath: string): void {
+  renameImpl(db, oldPath, newPath, true);
+}
 
-  assertNotReadOnly(db, oldCanonical);
-  assertNotReadOnly(db, newCanonical);
-
+function renameImpl(db: Database, oldPath: string, newPath: string, preflight: boolean): void {
   db.transactionSync(() => {
-    const source = resolveInode(db, oldCanonical, { followSymlinks: false });
+    const from = canonicalizePath(oldPath);
+    const { path: oldCanonical, name: oldName } = from;
+    const checkedOld = preflight ? directEntry(db, from) : undefined;
+    const checkedSource = preflight ? mutationNode(db, from, checkedOld) : undefined;
+    const to = canonicalizePath(newPath);
+    const { path: newCanonical, name: newName } = to;
+    const checkedNew = preflight ? directEntry(db, to, checkedOld) : undefined;
+    if (preflight && checkedNew === undefined)
+      resolveInode(db, newCanonical, { followSymlinks: false });
+
+    if (oldCanonical === "/") {
+      throw createWorkspaceError("EINVAL", "cannot rename root", oldCanonical);
+    }
+    if (newCanonical === "/") {
+      throw createWorkspaceError("EINVAL", "cannot rename onto root", newCanonical);
+    }
+    assertNotReadOnly(db, oldCanonical);
+    assertNotReadOnly(db, newCanonical);
+
+    // Outside the provider preflight, a rejected rename need not walk
+    // either path, and a missing source need not walk the destination.
+    const oldEntry = preflight ? checkedOld : directEntry(db, from);
+    const source = checkedSource === undefined ? mutationNode(db, from, oldEntry) : checkedSource;
     if (source === null) {
       throw createWorkspaceError("ENOENT", `no such path: ${oldCanonical}`, oldCanonical);
     }
-
-    // Resolve the source's real parent dirent. The parent path is
-    // resolved with symlinks followed so a request through a symlinked
-    // directory lands on the real container; the inode is then
-    // identified by (parent_inode, name) rather than by child_inode so
-    // a hardlinked source touches only the requested name.
-    const { parts: oldParts } = canonicalizePath(oldCanonical);
-    const oldName = oldParts[oldParts.length - 1];
-    const oldParentPath = oldParts.length === 1 ? "/" : `/${oldParts.slice(0, -1).join("/")}`;
-    const oldParent = resolveInode(db, oldParentPath);
-    if (oldParent?.type !== "dir") {
+    const oldParent = mutationParent(db, from, oldEntry);
+    if (oldParent === undefined) {
       throw createWorkspaceError("ENOENT", `no such path: ${oldCanonical}`, oldCanonical);
     }
-    const oldParentReal = pathOf(db, oldParent.inode);
-    if (oldParentReal === null) {
-      throw createWorkspaceError("ENOENT", `no such path: ${oldCanonical}`, oldCanonical);
-    }
-    const oldRealPath = oldParentReal === "/" ? `/${oldName}` : `${oldParentReal}/${oldName}`;
+    const oldRealPath = oldParent.realPath;
     assertNotReadOnly(db, oldRealPath);
-
     if (oldCanonical === newCanonical) return;
 
-    const newName = newParts[newParts.length - 1];
-    const newParentPath = newParts.length === 1 ? "/" : `/${newParts.slice(0, -1).join("/")}`;
-    const newParent = resolveInode(db, newParentPath);
-    if (newParent?.type !== "dir") {
+    // Reuse a preflight or a shared parent. For an unrelated destination,
+    // walking down to a link before resolving its parent costs an extra
+    // trip over the prefix. Let mutationParent do the one walk instead.
+    let newEntry = checkedNew;
+    if (!preflight && oldEntry?.parentPath === to.parentPath) {
+      newEntry = directEntry(db, to, oldEntry);
+    }
+    const newParent = mutationParent(db, to, newEntry);
+    if (newParent === undefined) {
       throw createWorkspaceError(
         "ENOENT",
         `parent directory missing: ${newCanonical}`,
         newCanonical,
       );
     }
-    const newParentReal = pathOf(db, newParent.inode);
-    if (newParentReal === null) {
-      throw createWorkspaceError(
-        "ENOENT",
-        `parent directory missing: ${newCanonical}`,
-        newCanonical,
-      );
-    }
-    const newRealPath = newParentReal === "/" ? `/${newName}` : `${newParentReal}/${newName}`;
+    const newRealPath = newParent.realPath;
     assertNotReadOnly(db, newRealPath);
 
     // A rename whose source and destination resolve to the very same
@@ -81,14 +84,17 @@ export function rename(db: Database, oldPath: string, newPath: string): void {
     // the names differ and the source link must still be removed.
     if (oldParent.inode === newParent.inode && oldName === newName) return;
 
-    const existing = db.one<{ child_inode: number; type: "file" | "dir" | "symlink" }>(
-      `SELECT d.child_inode AS child_inode, n.type AS type
+    const existing =
+      newEntry !== undefined
+        ? newEntry?.node
+        : db.one<{ inode: number; type: NodeType }>(
+            `SELECT d.child_inode AS inode, n.type AS type
          FROM vfs_dirents d
          JOIN vfs_nodes n ON n.inode = d.child_inode
         WHERE d.parent_inode = ? AND d.name = ?`,
-      newParent.inode,
-      newName,
-    );
+            newParent.inode,
+            newName,
+          );
 
     // Authoritative directory self-move guard. It tests the *resolved*
     // destination parent inode against the source subtree, so it catches
@@ -111,7 +117,7 @@ export function rename(db: Database, oldPath: string, newPath: string): void {
       if (existing.type === "dir") {
         const childCount = db.scalar<number>(
           "SELECT COUNT(*) FROM vfs_dirents WHERE parent_inode = ?",
-          existing.child_inode,
+          existing.inode,
         );
         if ((childCount ?? 0) > 0) {
           throw createWorkspaceError("ENOTEMPTY", `not empty: ${newCanonical}`, newCanonical);
@@ -123,7 +129,7 @@ export function rename(db: Database, oldPath: string, newPath: string): void {
       // Order matters: displace before unlinking the source so a
       // hardlink-onto-hardlink rename never momentarily drops to zero
       // links and reaps the inode it is about to re-point.
-      unlinkDirent(db, newParent.inode, newName, existing.child_inode, existing.type);
+      unlinkDirent(db, newParent.inode, newName, existing.inode, existing.type);
     }
 
     // Unlink only the source name; a hardlinked source keeps its other

@@ -12,6 +12,7 @@ import { getBlobBytes } from "./fs/blobCache";
 import { link as linkImpl } from "./fs/link";
 import type { MkdirOptions } from "./fs/mkdir";
 import { mkdir as mkdirImpl } from "./fs/mkdir";
+import { getReadOnlyMountRoots } from "./fs/mount-guard";
 import {
   mkdirInMount,
   passthroughRootListedBy,
@@ -28,6 +29,7 @@ import {
 } from "./fs/passthrough";
 import {
   asReadOnly,
+  hasPassthroughMounts,
   isPassthroughUnsupported,
   isWritableSource,
   passthroughUnsupported,
@@ -39,7 +41,7 @@ import { findPendingWriteBuffer } from "./fs/pendingWriteBuffer";
 import { readdir as readdirImpl, readdirEntries, type WorkspaceDirentEntry } from "./fs/readdir";
 import { readRangeSync as readRangeSyncImpl } from "./fs/readFile";
 import { readlink as readlinkImpl } from "./fs/readlink";
-import { rename as renameImpl } from "./fs/rename";
+import { rename as renameImpl, renameUnbuffered } from "./fs/rename";
 import { resolveInode } from "./fs/resolve";
 import { rm as rmImpl } from "./fs/rm";
 import { stat as statImpl, type WorkspaceStatResult } from "./fs/stat";
@@ -51,7 +53,7 @@ import {
   type WatchHandle,
   type WatchOptions,
 } from "./fs/watch";
-import { deleteWriteBuffer, getWriteBuffer } from "./fs/writeBuffer";
+import { deleteWriteBuffer, getWriteBuffer, hasWriteBuffers } from "./fs/writeBuffer";
 import {
   createFileSync as createFileSyncImpl,
   flushPendingByPath,
@@ -335,7 +337,7 @@ export class SQLiteWorkspaceProvider {
   rmdirSync(path: string): void {
     this.#write(() => {
       this.#rejectPassthroughWrite(path);
-      flushPendingUnderNode(this.db, path, this.now);
+      if (this.#needsRemovalCheck()) flushPendingUnderNode(this.db, path, this.now);
       rmImpl(this.db, path, {});
     });
   }
@@ -352,6 +354,7 @@ export class SQLiteWorkspaceProvider {
   unlinkSync(path: string): void {
     this.#write(() => {
       this.#rejectPassthroughWrite(path);
+      if (!this.#needsRemovalCheck()) return rmImpl(this.db, path, {});
       // If a buffered create is still pending for this path, commit it
       // first so rm sees a real inode to unlink, and so its blob is
       // reaped with the unlink, matching the non-buffered shape. The
@@ -414,6 +417,7 @@ export class SQLiteWorkspaceProvider {
     this.#write(() => {
       this.#rejectPassthroughWrite(oldPath);
       this.#rejectPassthroughWrite(newPath);
+      if (!hasWriteBuffers(this.db)) return renameUnbuffered(this.db, oldPath, newPath);
       // Commit any still-pending creates at either end before the rename
       // touches dirents: the source needs a real inode to move, and a
       // pending buffer at the destination would otherwise slip past
@@ -814,6 +818,16 @@ export class SQLiteWorkspaceProvider {
   #rejectListedRoot(path: string): void {
     const root = passthroughRootListedBy(this.db, path);
     if (root !== undefined) throw passthroughUnsupported(path, root);
+  }
+
+  // With no buffers, rm already does the only lookup we need. Keep the
+  // early check around mounts: a link loop fails before the mount guard.
+  #needsRemovalCheck(): boolean {
+    return (
+      hasWriteBuffers(this.db) ||
+      hasPassthroughMounts(this.db) ||
+      getReadOnlyMountRoots(this.db).length > 0
+    );
   }
 
   // Run a write, failing with EROFS when it reaches a passthrough root

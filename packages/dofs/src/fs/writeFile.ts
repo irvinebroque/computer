@@ -14,6 +14,7 @@ import {
   assertNotInReadOnlyMount,
   assertNotReadOnly,
 } from "./mount-guard";
+import { lookupChild } from "./mutationPath";
 import { findPendingWriteBuffer } from "./pendingWriteBuffer";
 import { pinHashes } from "./pins";
 import { dropChunks, linkChunk, replaceChunk, setNodeManifest } from "./refs";
@@ -87,26 +88,19 @@ function resolveParent(
     // mount, whether or not the store has rows there.
     assertNotEnteringPassthrough(db, [...realParts, name], canonical);
     const parentInode = inodeStack[inodeStack.length - 1];
-    const child = db.one<{ child_inode: number }>(
-      "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
-      parentInode,
-      name,
-    );
-    if (child === undefined) {
+    const node = lookupChild(db, parentInode, name);
+    if (node === undefined) {
       throw createWorkspaceError("ENOENT", `parent directory missing: ${canonical}`, canonical);
     }
-    const node = db.one<{
-      inode: number;
-      type: "file" | "dir" | "symlink";
-      link_target: string | null;
-    }>("SELECT inode, type, link_target FROM vfs_nodes WHERE inode = ?", child.child_inode);
-    if (node === undefined) {
+    if (node.type === null) {
       throw createWorkspaceError("ENOENT", `dangling dirent: ${canonical}`, canonical);
     }
     if (node.type === "symlink") {
       ancestorInodes.add(node.inode);
       countSymlinkFollow(follows, canonical);
-      const target = node.link_target ?? "";
+      const target =
+        db.scalar<string | null>("SELECT link_target FROM vfs_nodes WHERE inode = ?", node.inode) ??
+        "";
       const targetParts = symlinkTargetParts(target, realParts);
       assertNotInReadOnlyMount(db, clampedPathFromParts(targetParts));
       if (target.startsWith("/")) {

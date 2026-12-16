@@ -96,6 +96,10 @@ export function getPendingWriteBufferByParent(
   return caches.get(db)?.byPendingParent.get(pendingParentKey(parentInode, leafName));
 }
 
+export function hasWriteBuffers(db: Database): boolean {
+  return (caches.get(db)?.byInode.size ?? 0) > 0;
+}
+
 export function hasPendingWriteBuffers(db: Database): boolean {
   return (caches.get(db)?.byPendingParent.size ?? 0) > 0;
 }
