@@ -272,6 +272,30 @@ describe("grep", () => {
     });
   });
 
+  it("checks a distinct suffix before searching large padded files", async () => {
+    await withDB(async (db) => {
+      const pad = "x".repeat(64 * 1024);
+      const literal = "xxx\0xxx";
+      await writeFile(db, "/a", pad, {}, () => 0);
+      await writeFile(db, "/b", `${pad}\n\0`, {}, () => 0);
+      await writeFile(db, "/c", `${pad}\n${literal}`, {}, () => 0);
+      await writeFile(db, "/d", `${pad}\ny\0xxx`, {}, () => 0);
+      const all = vi.spyOn(db, "all");
+
+      expect(await grep(db, literal, "/")).toEqual([{ path: "/c", line: 2, text: literal }]);
+      // The suffix starts with NUL, not the padding. A one-byte check
+      // would still try the whole literal at every position in /b.
+      const bindings = all.mock.calls.flatMap(([, ...values]) => values);
+      expect(bindings).toContainEqual(new TextEncoder().encode("\0xxx"));
+
+      await writeFile(db, "/periodic", "abc".repeat(24 * 1024), {}, () => 0);
+      all.mockClear();
+      expect(await grep(db, "abcabc!", "/")).toEqual([]);
+      const periodic = all.mock.calls.flatMap(([, ...values]) => values);
+      expect(periodic).toContainEqual(new TextEncoder().encode("!"));
+    });
+  });
+
   it("does not bind a literal longer than 64 bytes once per file", async () => {
     await withDB(async (db) => {
       const pattern = `a${"b".repeat(63)}y`;

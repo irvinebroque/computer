@@ -143,6 +143,15 @@ function literalProbe(
   }
   const needle = new TextEncoder().encode(pattern);
   if (needle.byteLength > maxBytes) return undefined;
+  // instr tries the full needle wherever its first byte occurs. When a
+  // sample suggests that byte is common, check a suffix first. Prefer a
+  // byte outside the opening four to avoid short runs of repeated text.
+  // A missing suffix proves a miss, regardless of the sample.
+  const first = needle.slice(0, 1);
+  const prefix = needle.subarray(0, 4);
+  let different = needle.findIndex((byte) => !prefix.includes(byte));
+  if (different < 0) different = needle.findIndex((byte) => byte !== needle[0]);
+  const suffix = different < 0 ? null : needle.slice(different);
   const rev = currentRev(db);
   let stale = false;
 
@@ -164,10 +173,14 @@ function literalProbe(
     // A directory page can outlive a rename or overwrite. Only trust its
     // inode and size while the filesystem is still at the same revision.
     const row = db.one<{ bytes: Uint8Array | null }>(
-      `SELECT CASE WHEN instr(b.bytes, ?) THEN b.bytes END AS bytes
+      `SELECT CASE WHEN c.size >= 16384 AND instr(substr(b.bytes, c.size / 2, 4), ?)
+                        AND instr(b.bytes, ?) = 0 THEN NULL
+                   WHEN instr(b.bytes, ?) THEN b.bytes END AS bytes
          FROM vfs_chunks c JOIN vfs_blob_bytes b ON b.hash = c.hash
         WHERE c.inode = ? AND c.idx = 0 AND c.size = ? AND length(b.bytes) = c.size
           AND (SELECT v FROM vfs_meta WHERE k = 'rev') = ?`,
+      first,
+      suffix,
       needle,
       node.inode,
       node.size,
