@@ -37,6 +37,23 @@ describe("SQLiteWorkspaceProvider mutations", () => {
     });
   });
 
+  it("follows links on writes without skipping a non-directory before ..", async () => {
+    await withDB((db) => {
+      const p = new SQLiteWorkspaceProvider(db);
+      p.mkdirSync("/dir");
+      p.symlinkSync("/dir", "/alias");
+      p.symlinkSync("target", "/dir/link");
+      p.writeFileSync("/alias/link", "first");
+      p.writeFileSync("/alias/link", "second");
+      expect(p.readFileSync("/dir/target", "utf8")).toBe("second");
+      p.symlinkSync("target/../other", "/dir/bad");
+      expect(() => p.writeFileSync("/alias/bad", "x")).toThrowError(
+        expect.objectContaining({ code: "ENOTDIR" }),
+      );
+      expect(p.existsSync("/dir/other")).toBe(false);
+    });
+  });
+
   it("checks both rename paths for link loops before rejecting a missing source", async () => {
     await withDB((db) => {
       const p = new SQLiteWorkspaceProvider(db);

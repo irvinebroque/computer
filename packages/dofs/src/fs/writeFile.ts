@@ -98,7 +98,9 @@ function resolveParent(
     if (node.type === "symlink") {
       ancestorInodes.add(node.inode);
       countSymlinkFollow(follows, canonical);
-      const target = node.link_target ?? "";
+      const target =
+        db.scalar<string | null>("SELECT link_target FROM vfs_nodes WHERE inode = ?", node.inode) ??
+        "";
       const targetParts = symlinkTargetParts(target, realParts);
       assertNotInReadOnlyMount(db, clampedPathFromParts(targetParts));
       if (target.startsWith("/")) {
@@ -164,7 +166,7 @@ interface DirectWriteTarget {
   leafName: string;
   canonicalPath: string;
   ancestorInodes: number[];
-  existing: ReturnType<typeof lookupChild>;
+  existingInode?: number;
 }
 
 // Match resolveInode's Linux-compatible cap. Final symlinks are
@@ -223,13 +225,17 @@ function resolveDirectWriteTarget(
   const canonicalPath =
     parent.canonicalPath === "/" ? `/${leafName}` : `${parent.canonicalPath}/${leafName}`;
   assertNotReadOnly(db, canonicalPath);
-  const existing = lookupChild(db, parent.inode, leafName);
+  const existing = db.one<{ child_inode: number }>(
+    "SELECT child_inode FROM vfs_dirents WHERE parent_inode = ? AND name = ?",
+    parent.inode,
+    leafName,
+  );
   return {
     parentInode: parent.inode,
     leafName,
     canonicalPath,
     ancestorInodes: parent.ancestorInodes,
-    existing,
+    existingInode: existing?.child_inode,
   };
 }
 
@@ -246,8 +252,7 @@ function resolveWriteTarget(
 
   while (true) {
     const direct = resolveDirectWriteTarget(db, targetParts, targetCanonical, follows);
-    const node = direct.existing;
-    if (node === undefined) {
+    if (direct.existingInode === undefined) {
       return {
         kind: "create",
         parentInode: direct.parentInode,
@@ -259,7 +264,11 @@ function resolveWriteTarget(
       throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);
     }
 
-    if (node.type === null) {
+    const node = db.one<{ type: "file" | "dir" | "symlink"; link_target: string | null }>(
+      "SELECT type, link_target FROM vfs_nodes WHERE inode = ?",
+      direct.existingInode,
+    );
+    if (node === undefined) {
       throw createWorkspaceError("ENOENT", `dangling dirent: ${targetCanonical}`, targetCanonical);
     }
     if (node.type === "dir") {
@@ -272,7 +281,7 @@ function resolveWriteTarget(
     if (node.type !== "symlink") {
       return {
         kind: "existing",
-        inode: node.inode,
+        inode: direct.existingInode,
         canonicalPath: direct.canonicalPath,
       };
     }
@@ -710,7 +719,7 @@ export function createFileSync(
   const mtime = now();
 
   db.transactionSync(() => {
-    if (target.existing !== undefined) {
+    if (target.existingInode !== undefined) {
       throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);
     }
     const rev = incrementRev(db);
@@ -775,7 +784,7 @@ export function openWriteBufferForCreateSync(
   }
   const target = directTargetForPath(db, path);
   if (
-    target.existing !== undefined ||
+    target.existingInode !== undefined ||
     getPendingWriteBufferByPath(db, target.canonicalPath) !== undefined
   ) {
     throw createWorkspaceError("EEXIST", `path exists: ${canonical}`, canonical);

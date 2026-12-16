@@ -7,12 +7,14 @@ import { resolveInode } from "./resolve";
 
 type NodeType = "file" | "dir" | "symlink";
 
-// Keep a dangling dirent distinct from a missing one. An exclusive
-// create still fails with EEXIST when the name is taken.
+// The scalar lookup keeps a dangling dirent distinct from a missing
+// one and preserves the write resolver's error messages. A join here
+// costs more than two separate lookups with Node SQLite.
 export function lookupChild(db: Database, parent: number, name: string) {
-  return db.one<{ inode: number; type: NodeType | null; link_target: string | null }>(
-    `SELECT d.child_inode AS inode, n.type, n.link_target
-       FROM vfs_dirents d LEFT JOIN vfs_nodes n ON n.inode = d.child_inode
+  return db.one<{ inode: number; type: NodeType | null }>(
+    `SELECT d.child_inode AS inode,
+            (SELECT n.type FROM vfs_nodes n WHERE n.inode = d.child_inode) AS type
+       FROM vfs_dirents d
       WHERE d.parent_inode = ? AND d.name = ?`,
     parent,
     name,
