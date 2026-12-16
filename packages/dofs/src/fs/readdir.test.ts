@@ -95,6 +95,25 @@ describe("readdir", () => {
     });
   });
 
+  it.each([0, 1])("does not scan the tail on a stale page with %i extra entries", async (extra) => {
+    await withDB(async (raw) => {
+      const counts = new CountingStorage(raw);
+      const db = new Database(counts);
+      for (let i = 0; i < 80; i += 1) {
+        await writeFile(db, `/file-${100 + i}`, "", {}, () => 0);
+      }
+      const limit = 4 + extra;
+      readdir(db, "/", { limit });
+      await writeFile(db, "/before", "", {}, () => 0);
+      counts.reset();
+      const page = readdir(db, "/", { offset: 4, limit });
+      expect(page[0].name).toBe("file-103");
+      // A stale seek should cost only revision checks in addition to
+      // the normal offset query, not a scan of all the remaining names.
+      expect(counts.rowsRead).toBeLessThanOrEqual(2 * (4 + limit) + 5);
+    });
+  });
+
   it("restarts at the requested offset after a rename through an alias", async () => {
     await withDB(async (db) => {
       mkdir(db, "/dir", {}, () => 0);

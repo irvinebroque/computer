@@ -166,9 +166,12 @@ function readRows(
     // The list tool fetches one extra entry to detect another page. Include
     // that entry again when its offset is the start of the requested page.
     const comparison = offset === previous.nextOffset ? ">" : ">=";
+    // Put the revision check in the seek bound. A stale position gives
+    // SQLite a NULL bound so it stops immediately. A separate predicate
+    // can make it walk every remaining name before returning no rows.
     const rows = db.all<DirentRow>(
       `SELECT ${DIRENT_COLUMNS} ${DIRENT_SOURCE}
-          AND d.name ${comparison} ? AND ${REVISION} = ?
+          AND d.name ${comparison} (SELECT ? FROM vfs_meta WHERE k = 'rev' AND v = ?)
         ORDER BY d.name LIMIT ?`,
       parentInode,
       previous.name,
