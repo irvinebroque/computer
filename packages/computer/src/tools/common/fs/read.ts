@@ -166,10 +166,6 @@ export function createReadExecutor(
       actualBytes: number,
       lineStart: number,
     ): boolean => {
-      if (currentLine < startLine) {
-        currentLine += 1;
-        return true;
-      }
       if (collected.length >= lineCap) {
         truncatedByBudget = true;
         nextByteOffset = lineStart;
@@ -218,6 +214,10 @@ export function createReadExecutor(
       }
     };
     const finishLine = (): boolean => {
+      if (currentLine < startLine) {
+        currentLine += 1;
+        return true;
+      }
       const bytes = joinBytes(keptParts, keptLength);
       const result = processLine(bytes, actualLength, lineStart);
       keptParts = [];
@@ -230,11 +230,10 @@ export function createReadExecutor(
       let cursor = 0;
       while (cursor < chunk.byteLength) {
         const newline = chunk.indexOf(0x0a, cursor);
-        if (newline === -1) {
-          append(chunk.subarray(cursor));
-          break;
+        if (currentLine >= startLine) {
+          append(chunk.subarray(cursor, newline === -1 ? chunk.byteLength : newline));
         }
-        append(chunk.subarray(cursor, newline));
+        if (newline === -1) break;
         const afterNewline = absoluteOffset + newline + 1;
         if (!finishLine()) {
           keepGoing = false;
@@ -252,7 +251,8 @@ export function createReadExecutor(
       absoluteOffset += chunk.byteLength;
       if (!keepGoing) break;
     }
-    if (keepGoing && actualLength > 0) finishLine();
+    // A skipped final line can have bytes but no buffered text.
+    if (keepGoing && absoluteOffset > lineStart) finishLine();
 
     if (firstLineOverflow) {
       return {

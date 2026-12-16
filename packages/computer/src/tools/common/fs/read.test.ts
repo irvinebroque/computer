@@ -47,6 +47,49 @@ describe("readFromStore", () => {
     });
   });
 
+  it("skips a long line across chunks without copying its bytes", async () => {
+    let copiedBytes = 0;
+    class SkippedChunk extends Uint8Array {
+      override slice(start?: number, end?: number) {
+        const copy = super.slice(start, end);
+        copiedBytes += copy.byteLength;
+        return copy;
+      }
+    }
+    const chunk = new SkippedChunk(64 * 1024).fill(0x61);
+    const tail = encode("\r\n\n☁\r\nmore");
+    const target = store("", 8 * chunk.byteLength + tail.byteLength);
+    target.readChunks = async function* () {
+      for (let i = 0; i < 8; i += 1) yield chunk;
+      yield tail.subarray(0, 4);
+      yield tail.subarray(4, 8);
+      throw new Error("Read past the requested page");
+    };
+
+    await expect(
+      readFromStore(
+        { store: target, includeLineNumbers: true },
+        { path: "/workspace/file.txt", offset: 3, limit: 1 },
+      ),
+    ).resolves.toEqual({
+      path: "/workspace/file.txt",
+      content: "3\t☁\r",
+      startLine: 3,
+      endLine: 3,
+      totalLines: null,
+      truncated: true,
+      nextOffset: 4,
+      nextByteOffset: 8 * chunk.byteLength + 8,
+    });
+    expect(copiedBytes).toBe(0);
+  });
+
+  it.each(["\n\n", "one\ntwo", "one\ntwo\n"])("counts skipped lines in %j at EOF", async (text) => {
+    await expect(
+      readFromStore({ store: store(text) }, { path: "/workspace/file.txt", offset: 3 }),
+    ).resolves.toEqual({ error: "Offset 3 is beyond end of file (2 line(s))" });
+  });
+
   it("continues directly from a returned byte position", async () => {
     const target = store("first\nsecond\nthird\n");
     const first = await readFromStore(
