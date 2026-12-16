@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { getBlobBytes } from "../fs/blobCache";
 import { mkdir, mkdirForSyncParents } from "../fs/mkdir";
 import { readOnlyRootFor } from "../fs/mount-guard";
+import { directEntry } from "../fs/mutationPath";
 import {
   mkdirInMount,
   readdirWithPassthrough,
@@ -28,7 +29,7 @@ import { rm } from "../fs/rm";
 import { symlink } from "../fs/symlink";
 import { unlinkDirent } from "../fs/unlink";
 import { assertChunkWindows, CHUNK_SIZE, linkStagedChunksSync } from "../fs/writeFile";
-import { canonicalizePath } from "../path";
+import { type CanonicalPath, canonicalizePath } from "../path";
 import { incrementRev } from "../rev";
 import type { Database } from "../storage";
 import { stageBlob } from "./blobs";
@@ -315,6 +316,9 @@ function passthroughRootReached(error: unknown): string | undefined {
 }
 
 interface ApplyRun {
+  // A previous link only tells us to try the full resolver first. It
+  // never supplies a cached inode or path, even within one batch.
+  linkedParent: string | undefined;
   readonly objects: Map<string, Uint8Array>;
   readonly options: ApplyOptions;
   readonly pulled: PullContext | undefined;
@@ -335,8 +339,23 @@ function applyOne(db: Database, entry: ChangeEntry, run: ApplyRun): number | und
   // pull from bumping vfs_meta.rev for entries that are
   // already in place, which in turn stops the next push from
   // re-shipping them.
+  let directFile: CanonicalPath | undefined;
   if (options.source === "upstream" && entry.kind !== "delete") {
-    if (alreadyApplied(db, entry)) return undefined;
+    if (entry.kind === "file") {
+      const path = canonicalizePath(entry.path);
+      const target = path.parentPath === run.linkedParent ? undefined : directEntry(db, path);
+      if (!target || target.parent.real !== path.parentPath) {
+        if (target) run.linkedParent = path.parentPath;
+        if (alreadyApplied(db, entry)) return undefined;
+      } else if (target.node === undefined || target.node.type === "file") {
+        if (target.node && fileMatches(db, target.node.inode, entry)) return undefined;
+        directFile = path;
+      }
+      // A link or directory at the leaf cannot match a file. Leave its
+      // replacement to the ordinary path after object validation.
+    } else if (alreadyApplied(db, entry)) {
+      return undefined;
+    }
   }
   // Protect local changes without comparing independent peer rev
   // spaces. See tombstoneIsStale: a replayed delete must not clobber a
@@ -394,7 +413,7 @@ function applyOne(db: Database, entry: ChangeEntry, run: ApplyRun): number | und
     }
     return 0;
   }
-  const fileResult = applyFileEntry(db, entry, objects);
+  const fileResult = applyFileEntry(db, entry, objects, directFile);
   if (fileResult.blockingRoot !== undefined) {
     skipped.push({
       path: entry.path,
@@ -487,6 +506,7 @@ function openRun(db: Database, objects: Map<string, Uint8Array>, options: ApplyO
     pulled: openPullContext(db, options),
     deferredDirs: [],
     deferredMountDirs: [],
+    linkedParent: undefined,
     skipped: [],
   };
 }
@@ -971,6 +991,7 @@ function applyFileEntry(
   db: Database,
   entry: Extract<ChangeEntry, { kind: "file" }>,
   objects: Map<string, Uint8Array>,
+  directFile: CanonicalPath | undefined,
 ): { total: number; blockingRoot?: string } {
   assertChunkWindows(entry.chunks, entry.path);
   // Chunks found already staged may be unreferenced, and the sweep runs
@@ -980,7 +1001,7 @@ function applyFileEntry(
     entry.chunks.map((c) => c.hash),
   );
   try {
-    return linkFileEntry(db, entry, objects);
+    return linkFileEntry(db, entry, objects, directFile);
   } finally {
     linking.release();
   }
@@ -990,7 +1011,9 @@ function linkFileEntry(
   db: Database,
   entry: Extract<ChangeEntry, { kind: "file" }>,
   objects: Map<string, Uint8Array>,
+  directFile: CanonicalPath | undefined,
 ): { total: number; blockingRoot?: string } {
+  let destination = directFile;
   let total = 0;
   for (const c of entry.chunks) {
     total += c.size;
@@ -1003,17 +1026,29 @@ function linkFileEntry(
       }
       assertChunkSize(bytes.byteLength, c.size, c.hash, entry.path);
       stageBlob(db, c.hash, bytes);
+      // Do not reuse a lookup across staging an inline object.
+      destination = undefined;
       continue;
     }
     assertChunkSize(staged, c.size, c.hash, entry.path);
   }
-  const parentResult = ensureParentDirectories(db, entry.path, entry.mtime);
-  if (parentResult.blockingRoot !== undefined) {
-    return { total, blockingRoot: parentResult.blockingRoot };
+  if (destination === undefined) {
+    const parentResult = ensureParentDirectories(db, entry.path, entry.mtime);
+    if (parentResult.blockingRoot !== undefined) {
+      return { total, blockingRoot: parentResult.blockingRoot };
+    }
+    removeReplaceableFinalEntry(db, parentResult.path, "file");
+    destination = canonicalizePath(parentResult.path);
   }
-  removeReplaceableFinalEntry(db, parentResult.path, "file");
-  const { parts, path: canonical } = canonicalizePath(parentResult.path);
-  linkStagedChunksSync(db, canonical, parts, entry.chunks, { mode: entry.mode }, entry.mtime);
+  // The write still resolves its target and checks the bytes in its own transaction.
+  linkStagedChunksSync(
+    db,
+    destination.path,
+    destination.parts,
+    entry.chunks,
+    { mode: entry.mode },
+    entry.mtime,
+  );
   return { total };
 }
 
@@ -1200,13 +1235,7 @@ function alreadyApplied(db: Database, entry: Exclude<ChangeEntry, { kind: "delet
 
   if (entry.kind === "file") {
     if (live.type !== "file") return false;
-    const row = db.one<{ manifest_hash: Uint8Array | null }>(
-      "SELECT manifest_hash FROM vfs_nodes WHERE inode = ?",
-      live.inode,
-    );
-    if (!row?.manifest_hash) return false;
-    const wanted = computeManifestHash(entry.chunks);
-    return uint8Equal(row.manifest_hash, wanted);
+    return fileMatches(db, live.inode, entry);
   }
   if (entry.kind === "dir") {
     return live.type === "dir" && (live.mode & 0o7777) === (entry.mode & 0o7777);
@@ -1217,6 +1246,20 @@ function alreadyApplied(db: Database, entry: Exclude<ChangeEntry, { kind: "delet
     live.linkTarget === entry.target &&
     (live.mode & 0o7777) === (entry.mode & 0o7777)
   );
+}
+
+function fileMatches(
+  db: Database,
+  inode: number,
+  entry: Extract<ChangeEntry, { kind: "file" }>,
+): boolean {
+  const row = db.one<{ manifest_hash: Uint8Array | null }>(
+    "SELECT manifest_hash FROM vfs_nodes WHERE inode = ?",
+    inode,
+  );
+  if (!row?.manifest_hash) return false;
+  const wanted = computeManifestHash(entry.chunks);
+  return uint8Equal(row.manifest_hash, wanted);
 }
 
 function uint8Equal(a: Uint8Array, b: Uint8Array): boolean {
