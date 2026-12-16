@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 
+import { CountingStorage } from "../bench/counting-storage";
 import { ROOT_INODE } from "../schema/index";
 import { Database } from "../storage";
-import { RecordingStorage } from "../testing-recording";
 import { resolveInode, resolveInodeWithoutSymlinks } from "./resolve";
 import { withDB } from "./with-db";
 
@@ -76,19 +76,56 @@ describe("resolveInode", () => {
     });
   });
 
-  it("looks up each directory entry by both parent and name", async () => {
-    // Capture the resolver's own query. A search by parent alone visits
-    // every child, even when the path ends at the directory itself.
-    const storage = new RecordingStorage();
-    resolveInodeWithoutSymlinks(new Database(storage), "/wide/child");
-    const [{ query, bindings }] = storage.statements;
-
+  it("reads a bounded number of rows as a directory grows", async () => {
     await withDB((db) => {
-      const plan = db
-        .all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, ...bindings)
-        .map((row) => row.detail)
-        .join(" | ");
-      expect(plan).toContain("parent_inode=? AND name=?");
+      const dir = addNode(db, ROOT_INODE, "wide", { type: "dir" });
+      const child = addNode(db, dir, "child");
+      // Only workerd reports rowsRead. Node counts returned rows and
+      // checks the same results. The sync resolver bypasses the cache.
+      const counter = new CountingStorage(db);
+      const measured = new Database(counter);
+      function lookupRows() {
+        counter.reset();
+        expect(resolveInodeWithoutSymlinks(measured, "/wide")?.inode).toBe(dir);
+        expect(resolveInodeWithoutSymlinks(measured, "/wide/child")?.inode).toBe(child);
+        expect(resolveInodeWithoutSymlinks(measured, "/wide/missing")).toBeNull();
+        return counter.rowsRead;
+      }
+
+      const before = lookupRows();
+      for (let i = 0; i < 128; i++) addNode(db, dir, `sibling-${i}`);
+      expect(lookupRows()).toBeLessThanOrEqual(before * 2);
+    });
+  });
+
+  it("keeps rows read proportional to path depth", async () => {
+    await withDB((db) => {
+      const counter = new CountingStorage(db);
+      const measured = new Database(counter);
+      let parent = ROOT_INODE;
+      const parts: string[] = [];
+      function lookupRows(depth: number) {
+        while (parts.length < depth) {
+          const name = `dir-${parts.length}`;
+          parent = addNode(db, parent, name, { type: "dir" });
+          parts.push(name);
+        }
+        counter.reset();
+        expect(resolveInodeWithoutSymlinks(measured, `/${parts.join("/")}`)?.inode).toBe(parent);
+        return counter.rowsRead;
+      }
+
+      const shallow = lookupRows(8);
+      expect(lookupRows(32)).toBeLessThanOrEqual(shallow * 4);
+    });
+  });
+
+  it("treats numeric names and JSON punctuation as literal path segments", async () => {
+    await withDB((db) => {
+      const dir = addNode(db, ROOT_INODE, 'a."b[0]', { type: "dir" });
+      addNode(db, dir, "1");
+      const file = addNode(db, dir, "01");
+      expect(resolveInode(db, '/a."b[0]/01')?.inode).toBe(file);
     });
   });
 

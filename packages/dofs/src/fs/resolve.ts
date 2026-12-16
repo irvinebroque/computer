@@ -157,23 +157,20 @@ type CteResolution =
 // touches is returned so the caller can detect any symlink and fall
 // back.
 function resolveViaCte(db: Database, parts: string[]): CteResolution {
-  // CROSS JOIN keeps SQLite from reordering the walk. Read the next
-  // segment before looking up (parent_inode, name), or SQLite can scan
-  // every child of the directory before checking the name.
+  // Extract one name per level so SQLite can use both columns of the
+  // (parent_inode, name) key without scanning json_each at every step.
+  // Past the last segment json_extract returns NULL, matching no child.
   const rows = db.all<CteRow>(
     `WITH RECURSIVE
-       segs(level, name) AS (
-         SELECT key, value FROM json_each(?)
-       ),
        walk(level, inode, type, mode, mtime, size, link_target) AS (
          SELECT 0, n.inode, n.type, n.mode, n.mtime, n.size, n.link_target
            FROM vfs_nodes n
-          WHERE n.inode = ?
+          WHERE n.inode = ?2
          UNION ALL
          SELECT w.level + 1, n.inode, n.type, n.mode, n.mtime, n.size, n.link_target
            FROM walk w
-           CROSS JOIN segs s ON s.level = w.level
-           CROSS JOIN vfs_dirents d ON d.parent_inode = w.inode AND d.name = s.name
+           CROSS JOIN vfs_dirents d ON d.parent_inode = w.inode
+                                   AND d.name = json_extract(?1, '$[' || w.level || ']')
            CROSS JOIN vfs_nodes n ON n.inode = d.child_inode
           WHERE w.type = 'dir'
        )
