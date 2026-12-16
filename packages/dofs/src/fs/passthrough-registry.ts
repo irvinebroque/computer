@@ -12,6 +12,8 @@
 
 import { createWorkspaceError, type WorkspaceFsError } from "../errors";
 import type { Database } from "../storage";
+import type { FindOptions, WorkspaceFoundEntry } from "./find";
+import type { GrepOptions, WorkspaceGrepMatch } from "./grep";
 
 // What a passthrough mount reports for one path.
 export interface PassthroughStat {
@@ -46,6 +48,22 @@ export interface PassthroughReadResult {
 // entries, or throws. Every call gets a signal, aborted when the
 // operation no longer needs its result.
 export interface PassthroughSource {
+  // Serve the whole search, including filtering and paging, when it
+  // starts inside this mount. Paths are relative to the mount root.
+  readonly search?: {
+    find(
+      directory: string,
+      pattern: string | undefined,
+      options: FindOptions,
+      signal: AbortSignal,
+    ): Promise<WorkspaceFoundEntry[]>;
+    grep(
+      pattern: string,
+      path: string,
+      options: GrepOptions,
+      signal: AbortSignal,
+    ): Promise<WorkspaceGrepMatch[]>;
+  };
   // "read-write" routes writes under the root to the write methods
   // below; anything else is read-only, and every write fails with
   // EROFS without calling the source.

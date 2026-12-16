@@ -85,12 +85,8 @@ export async function grepFiles(
   options: GrepOptions,
   open: (path: string) => Promise<ReadableStream<Uint8Array>>,
 ): Promise<WorkspaceGrepMatch[]> {
-  const settings = normalizeOptions(options);
-  if (settings.limit === 0) return [];
-  const matcher = compileMatcher(pattern, {
-    regex: settings.regex,
-    ignoreCase: settings.ignoreCase,
-  });
+  const { context, offset, limit, matcher } = prepareGrep(pattern, options);
+  if (!matcher) return [];
   const matches: WorkspaceGrepMatch[] = [];
   const state: ScanState = { seen: 0, accepted: 0 };
   for await (const filePath of filePaths) {
@@ -98,9 +94,9 @@ export async function grepFiles(
       open,
       filePath,
       matcher,
-      settings.context,
-      settings.offset,
-      settings.limit,
+      context,
+      offset,
+      limit,
       state,
       matches,
     );
@@ -109,13 +105,9 @@ export async function grepFiles(
   return matches;
 }
 
-function normalizeOptions(options: GrepOptions): {
-  ignoreCase: boolean;
-  regex: boolean;
-  context: number;
-  limit: number;
-  offset: number;
-} {
+// Validate before handing a search to a mount so invalid options and
+// expressions still throw TypeError rather than a mount error.
+export function prepareGrep(pattern: string, options: GrepOptions) {
   const context = options.context ?? 0;
   if (!Number.isSafeInteger(context) || context < 0) {
     throw new TypeError("grep context must be a non-negative safe integer");
@@ -128,13 +120,14 @@ function normalizeOptions(options: GrepOptions): {
   if (!Number.isSafeInteger(offset) || offset < 0) {
     throw new TypeError("grep offset must be a non-negative safe integer");
   }
-  return {
-    ignoreCase: options.ignoreCase ?? false,
-    regex: options.regex ?? false,
-    context,
-    limit,
-    offset,
-  };
+  const matcher =
+    limit === 0
+      ? undefined
+      : compileMatcher(pattern, {
+          ignoreCase: options.ignoreCase ?? false,
+          regex: options.regex ?? false,
+        });
+  return { context, limit, offset, matcher };
 }
 
 function* filesUnder(

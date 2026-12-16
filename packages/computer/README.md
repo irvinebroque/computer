@@ -23,6 +23,7 @@ removed in a future release; each one names its replacement.
 | `Workspace`, `withWorkspace`, `getWorkspace`, `workspace.fs`, `workspace.runtime`, and the stub types | `@cloudflare/computer` | Stable |
 | The SQLite filesystem layer (`@cloudflare/dofs`, bundled into this package), including `SQLiteWorkspaceProvider` | `@cloudflare/computer` | Stable |
 | `CodemodeBackend` | `@cloudflare/computer/backends/codemode` | Stable |
+| Shared directories (`SharedWorkspace` and `SharedWorkspaceMount`) | `@cloudflare/computer` | Experimental |
 | Read-only mounts (`R2Bucket`, `WorkerBundle`) and the Vite plugin | `@cloudflare/computer`, `@cloudflare/computer/vite` | Stable |
 | Agent tools | `@cloudflare/computer/tools`, `@cloudflare/computer/tools/*` | Stable |
 | Host modules for isolate JavaScript: `codemode:git`, `codemode:artifacts`, `codemode:assets`, `codemode:tools` | `@cloudflare/computer/modules/git`, `modules/artifacts`, `modules/assets`, `modules/tools` | Stable |
@@ -531,6 +532,22 @@ worker-shell backend exposes a built-in `git` command. See
 [`docs/13_git_interface.md`](../../docs/13_git_interface.md).
 
 ## Sharing files
+
+To share a live directory between sessions, give each session its own
+`Workspace` and mount the same SQLite Durable Object in both:
+
+```ts
+import { SharedWorkspaceMount } from "@cloudflare/computer";
+
+// Use only identifiers the application has authorized together.
+const key = JSON.stringify([tenantId, projectId]);
+const mounts = { "/workspace/shared": SharedWorkspaceMount(() => env.SHARED.getByName(key)) };
+```
+
+Pass `mounts` when constructing each workspace. Only that directory is
+shared, not commands, session history or files elsewhere. See
+[Shared directories](../../docs/06_mount_interface.md#shared-directories)
+for the binding, access checks and limits.
 
 Two ways to get a file out of the workspace and into the world:
 
