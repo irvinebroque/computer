@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 
+import { CountingStorage } from "../bench/counting-storage";
 import { link } from "../fs/link";
 import { mkdir } from "../fs/mkdir";
 import { invalidateReadOnlyMountCache } from "../fs/mount-guard";
@@ -15,7 +16,7 @@ import { rm } from "../fs/rm";
 import { symlink } from "../fs/symlink";
 import { withDB, withTwoDBs } from "../fs/with-db";
 import { CHUNK_SIZE, writeFile, writeFileSync } from "../fs/writeFile";
-import type { Database } from "../storage";
+import { Database } from "../storage";
 import { applyChanges, applyChangesSync } from "./apply";
 import { stageBlob } from "./blobs";
 import type { ChangeEntry } from "./changes";
@@ -88,6 +89,178 @@ describe("applyChanges", () => {
       }
       return applyChanges(db, entries, new Map(), { source: "upstream" });
     };
+
+    it("walks direct file paths once for replay and once more for a write", async () => {
+      await withDB(async (storage) => {
+        const counter = new CountingStorage(storage);
+        const db = new Database(counter);
+        const bytes = new TextEncoder().encode("new");
+        const hash = createHash("sha256").update(bytes).digest();
+        stageBlob(db, hash, bytes);
+        const costs = async (dir: string) => {
+          mkdir(db, dir, { recursive: true }, () => 1);
+          const path = `${dir}/file`;
+          const measure = async (chunks: { hash: Uint8Array; size: number }[], applied: number) => {
+            counter.reset();
+            const result = await apply(db, [
+              {
+                kind: "file",
+                path,
+                rev: 2,
+                mode: 0o640,
+                mtime: 2,
+                size: chunks[0]?.size ?? 0,
+                chunks,
+              },
+            ]);
+            expect(result.applied).toBe(applied);
+            return counter.statements;
+          };
+          const content = [{ hash, size: bytes.byteLength }];
+          const create = await measure([], 1);
+          const overwrite = await measure(content, 1);
+          const replay = await measure(content, 0);
+          expect(await readFile(db, path, "utf8")).toBe("new");
+          return { create, overwrite, replay };
+        };
+        const shallow = await costs("/a");
+        const deep = await costs("/a/b/c/d/e/f/g");
+        // Six extra directories, one lookup per component in each walk.
+        expect.soft(deep.create - shallow.create).toBeLessThanOrEqual(12);
+        expect.soft(deep.overwrite - shallow.overwrite).toBeLessThanOrEqual(12);
+        expect.soft(deep.replay - shallow.replay).toBeLessThanOrEqual(6);
+      });
+    });
+
+    it("does not retry a failed direct walk for every sibling under a link", async () => {
+      await withDB(async (storage) => {
+        const counter = new CountingStorage(storage);
+        const db = new Database(counter);
+        mkdir(db, "/real", {}, () => 1);
+        for (let i = 0; i < 8; i++) await writeFile(db, `/real/${i}`, "", {}, () => 1);
+        const replay = async (parent: string) => {
+          mkdir(db, parent, { recursive: true }, () => 1);
+          symlink(db, "/real", `${parent}/link`, () => 2);
+          const entries = Array.from({ length: 8 }, (_, i): ChangeEntry => ({
+            kind: "file",
+            path: `${parent}/link/${i}`,
+            rev: i + 3,
+            mode: 0o644,
+            mtime: 3,
+            size: 0,
+            chunks: [],
+          }));
+          counter.reset();
+          expect((await apply(db, entries)).applied).toBe(0);
+          return counter.statements;
+        };
+        const shallow = await replay("/a");
+        const deep = await replay("/a/b/c/d/e/f/g");
+        // One probe that follows the link, then eight no-follow resolutions.
+        expect(deep - shallow).toBeLessThanOrEqual(6 * (3 + 8 * 2));
+      });
+    });
+
+    it("takes the direct path again after creating a parent", async () => {
+      await withDB(async (storage) => {
+        const counter = new CountingStorage(storage);
+        const db = new Database(counter);
+        mkdir(db, "/a/b/c/d/e", { recursive: true }, () => 1);
+        const measure = async (dir: string, split: boolean) => {
+          const entries = Array.from({ length: 8 }, (_, i): ChangeEntry => ({
+            kind: "file",
+            path: `/a/b/c/d/e/${dir}/${i}`,
+            rev: i + 3,
+            mode: 0o644,
+            mtime: 3,
+            size: 0,
+            chunks: [],
+          }));
+          counter.reset();
+          if (split) await apply(db, entries.splice(0, 1));
+          await apply(db, entries);
+          return counter.statements;
+        };
+        const batch = await measure("new", false);
+        const split = await measure("other", true);
+        expect(batch).toBeLessThanOrEqual(split);
+      });
+    });
+
+    it("does not walk a conflicting leaf again to rule out file replay", async () => {
+      await withDB(async (storage) => {
+        const counter = new CountingStorage(storage);
+        const db = new Database(counter);
+        const replace = async (dir: string) => {
+          mkdir(db, dir, { recursive: true }, () => 1);
+          const path = `${dir}/link`;
+          symlink(db, "/other", path, () => 2);
+          counter.reset();
+          const result = await apply(db, [
+            { kind: "file", path, rev: 3, mode: 0o644, mtime: 3, size: 0, chunks: [] },
+          ]);
+          expect(result.applied).toBe(1);
+          return counter.statements;
+        };
+        const shallow = await replace("/a");
+        const deep = await replace("/a/b/c/d/e/f/g");
+        expect(deep - shallow).toBeLessThanOrEqual(6 * 6);
+      });
+    });
+
+    it("replays a hardlink through a linked parent but skips a write to its read-only mount", async () => {
+      await withDB(async (db) => {
+        mkdir(db, "/locked", {}, () => 1);
+        await writeFile(db, "/original", "same", {}, () => 1);
+        link(db, "/original", "/locked/file");
+        symlink(db, "/locked", "/alias", () => 2);
+        db.run(
+          "INSERT INTO _vfs_mounts (root, kind, indexed, mode) VALUES ('/locked', 'test', 1, 'read-only')",
+        );
+        invalidateReadOnlyMountCache(db);
+        const before = currentRev(db);
+        const file: ChangeEntry = {
+          kind: "file",
+          path: "/alias/file",
+          rev: 5,
+          mtime: 5,
+          mode: 0o644,
+          size: 4,
+          chunks: [{ hash: createHash("sha256").update("same").digest(), size: 4 }],
+        };
+        expect(await apply(db, [file])).toMatchObject({ applied: 0, skipped: [] });
+        const result = await apply(db, [{ ...file, rev: 6, chunks: [], size: 0 }]);
+        expect(result.skipped).toMatchObject([
+          { path: file.path, mountRoot: "/locked", reason: "read-only" },
+        ]);
+        expect(currentRev(db)).toBe(before);
+        expect(await readFile(db, "/original", "utf8")).toBe("same");
+        expect(await readFile(db, "/locked/file", "utf8")).toBe("same");
+      });
+    });
+
+    it("rechecks a destination replaced by a link in the same batch", async () => {
+      await withDB(async (db) => {
+        await writeFile(db, "/target", "leave alone", {}, () => 1);
+        const file: ChangeEntry = {
+          kind: "file",
+          path: "/file",
+          rev: 2,
+          mode: 0o640,
+          mtime: 2,
+          size: 0,
+          chunks: [],
+        };
+        const result = await apply(db, [
+          file,
+          { kind: "symlink", path: "/file", target: "/target", rev: 3, mode: 0o777, mtime: 3 },
+          { ...file, rev: 4 },
+        ]);
+        expect(result.applied).toBe(3);
+        expect(await readFile(db, "/file", "utf8")).toBe("");
+        expect(await readFile(db, "/target", "utf8")).toBe("leave alone");
+      });
+    });
 
     it("creates missing parents before applying a file", async () => {
       await withDB(async (db) => {
@@ -388,6 +561,66 @@ describe("applyChanges", () => {
       } finally {
         all.mockRestore();
       }
+    });
+  });
+
+  it("rechecks a link retargeted to a read-only mount between entries", async () => {
+    await withDB(async (db) => {
+      mkdir(db, "/first", {}, () => 1);
+      mkdir(db, "/locked", {}, () => 1);
+      symlink(db, "/first", "/alias", () => 2);
+      symlink(db, "/locked", "/next", () => 2);
+      db.run(
+        "INSERT INTO _vfs_mounts (root, kind, indexed, mode) VALUES ('/locked', 'test', 1, 'read-only')",
+      );
+      invalidateReadOnlyMountCache(db);
+      async function* entries(): AsyncIterable<ChangeEntry> {
+        const file: ChangeEntry = {
+          kind: "file",
+          path: "/alias/a",
+          rev: 4,
+          mode: 0o644,
+          mtime: 4,
+          size: 0,
+          chunks: [],
+        };
+        yield file;
+        rename(db, "/next", "/alias");
+        yield { ...file, path: "/alias/b", rev: 5 };
+      }
+      const result = await applyChanges(db, entries(), new Map(), { source: "upstream" });
+      expect(result.applied).toBe(1);
+      expect(result.skipped).toMatchObject([
+        { path: "/alias/b", mountRoot: "/locked", reason: "read-only" },
+      ]);
+      expect(await readFile(db, "/first/a", "utf8")).toBe("");
+      expect(resolveInode(db, "/first/b")).toBeNull();
+      expect(resolveInode(db, "/locked/b")).toBeNull();
+    });
+  });
+
+  it("rechecks the destination after fetching an inline object", async () => {
+    await withDB(async (db) => {
+      await writeFile(db, "/target", "unchanged", {}, () => 1);
+      const bytes = new TextEncoder().encode("new");
+      const hash = createHash("sha256").update(bytes).digest();
+      const objects = new Map<string, Uint8Array>();
+      vi.spyOn(objects, "get").mockImplementationOnce(() => {
+        symlink(db, "/target", "/file", () => 2);
+        return bytes;
+      });
+      const entry: ChangeEntry = {
+        kind: "file",
+        path: "/file",
+        rev: 3,
+        mode: 0o640,
+        mtime: 3,
+        size: bytes.length,
+        chunks: [{ hash, size: bytes.length }],
+      };
+      applyChangesSync(db, [entry], objects, { source: "upstream" });
+      expect(await readFile(db, "/file", "utf8")).toBe("new");
+      expect(await readFile(db, "/target", "utf8")).toBe("unchanged");
     });
   });
 
